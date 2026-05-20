@@ -1,0 +1,84 @@
+[package]
+name = "keycast-rs"
+version = "0.1.0"
+edition = "2021"
+authors = ["yef <your@email.com>"]
+description = "Keystroke visualizer for Windows with free-position overlay and privacy filtering"
+license = "MIT"
+repository = "https://github.com/yef/keycast-rs"
+readme = "README.md"
+
+[[bin]]
+name = "keycast"
+path = "src/main.rs"
+
+# Hide console window on Windows in release builds (the binary is GUI-only)
+[package.metadata.winres]
+OriginalFilename = "keycast.exe"
+ProductName = "KeyCast"
+
+[dependencies]
+# Windows API bindings - using -sys variant for lighter footprint
+# We need: keyboard hooks, layered windows, monitor enumeration, foreground window
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+# Window creation (cross-platform abstraction, we lean on its Win32 backend)
+winit = "0.30"
+
+# Software rendering (no GPU needed for keystroke overlay)
+softbuffer = "0.4"
+
+# 2D graphics: text rendering, shapes, antialiasing
+tiny-skia = "0.11"
+
+# Font loading and shaping for keycap text
+fontdue = "0.9"
+
+# Immediate-mode UI for the settings window
+eframe = { version = "0.28", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "persistence",
+] }
+egui = "0.28"
+
+# System tray icon
+tray-icon = "0.14"
+
+# Cross-platform paths (we use it for %APPDATA% resolution)
+dirs = "5"
+
+# Configuration serialization
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# Global hotkey registration (for the toggle shortcut)
+global-hotkey = "0.5"
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+# Error handling
+thiserror = "1"
+anyhow = "1"
+
+# Channel utilities for inter-thread communication
+crossbeam-channel = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"          # Link-time optimization: smaller, faster binary at cost of compile time
+codegen-units = 1    # Better optimization, slower compile
+strip = true         # Strip symbols from final binary
+panic = "abort"      # Smaller binary, no unwinding (we don't catch panics anyway)
+
+[profile.dev]
+opt-level = 1        # Slight optimization so the overlay isn't laggy in debug builds

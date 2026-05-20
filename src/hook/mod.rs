@@ -1,0 +1,29 @@
+//! Keyboard hook abstraction.
+//!
+//! Currently only the Windows implementation exists. The module is structured
+//! this way so we can add macOS/Linux later if the project ever goes
+//! cross-platform without touching the rest of the codebase.
+
+use anyhow::Result;
+use crossbeam_channel::Sender;
+
+use crate::events::HookEvent;
+
+#[cfg(target_os = "windows")]
+mod windows;
+
+/// Run the keyboard hook on the current thread, forwarding events to `tx`.
+///
+/// This function blocks until the message loop exits (typically when the app
+/// shuts down). It must be called from a dedicated thread.
+pub fn run(tx: Sender<HookEvent>) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::run(tx)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("KeyCast-rs currently only supports Windows");
+    }
+}
