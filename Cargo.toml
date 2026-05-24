@@ -2,10 +2,10 @@
 name = "keycast-rs"
 version = "0.1.0"
 edition = "2021"
-authors = ["yef <your@email.com>"]
+authors = ["Yeferson Cordoba <yefersoncm@gmail.com>"]
 description = "Keystroke visualizer for Windows with free-position overlay and privacy filtering"
 license = "MIT"
-repository = "https://github.com/yef/keycast-rs"
+repository = "https://github.com/yefersoncm/keycast-rs"
 readme = "README.md"
 
 [[bin]]

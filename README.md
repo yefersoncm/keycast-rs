@@ -103,6 +103,27 @@ Key options under `[overlay]`:
 | `count_taps` | `true` | Coalesce consecutive rapid taps of the same key into `×N`. |
 | `max_keys` | `8` | Max keycaps shown at once. Set to `1` to show only the last key/combo. |
 
+### How keys are labeled
+
+Labels are resolved against your **active keyboard layout** (via `ToUnicodeEx`),
+so they show the character a key actually produces — correct symbols, upper- and
+lowercase (following Shift + CapsLock), and AltGr levels on non-US layouts. For
+example, on a Spanish layout you'll see `~`, `{`, and `ñ` rather than raw key
+codes. The translation is read-only, so it never swallows the foreground app's
+dead keys (e.g. accents).
+
+- **`label_mode`** chooses whether a modifier that *produces* a character is
+  folded into it (`result`: `AltGr++` → `~`, `Shift+1` → `!`) or shown as the
+  physical combination (`combination`: `AltGr++`, `Shift+1`). Plain shortcuts
+  like `Ctrl+C` look the same either way. AltGr is rendered as `AltGr+…`, not
+  `Ctrl+Alt+…`.
+- **Press vs. release** — a key is drawn lit while held and only begins fading
+  once released, so the overlay reflects what's physically down. Auto-repeat is
+  ignored; rapid consecutive taps of the same key collapse into `×N`.
+- **Special keys** — non-character keys get readable names (`Enter`, `↑`, `F5`,
+  `PgUp`). The `Fn` key (which Windows reports as the unassigned code `0xFF`) is
+  labeled `Fn` instead of a raw hex code.
+
 ## Roadmap
 
 Each hito (milestone) leaves the project in a runnable state.
