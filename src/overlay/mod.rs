@@ -1,26 +1,526 @@
 //! Transparent click-through overlay window that renders keystrokes.
 //!
-//! Implementation comes in Hito 2:
-//!   - winit Window with WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
-//!   - softbuffer for pixel buffer access
-//!   - tiny-skia for drawing antialiased shapes and text
+//! Runs on the main thread (winit/Windows require the event loop there). The
+//! window is created by winit, then we bolt on the layered/click-through
+//! extended styles (see [`window`]) and present frames with per-pixel alpha via
+//! `UpdateLayeredWindow` rather than winit's normal surface.
 //!
-//! For now this is a stub so the rest of the codebase compiles.
-
-#![allow(dead_code)]
+//! Keystrokes arrive as [`RenderCommand`]s through the winit `EventLoopProxy`
+//! (the logic thread fills it). A press becomes a [`Keycap`] shown in a *held*
+//! state — lit and not fading — until the matching release arrives, after which
+//! it fades out. We animate at ~60fps while anything is fading, sleep until the
+//! next state transition while keys are merely held, and idle when empty.
 
 pub mod renderer;
 pub mod styles;
 pub mod window;
 
-use anyhow::Result;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::window::{Window, WindowId, WindowLevel};
+
+use windows_sys::Win32::Foundation::HWND;
 
 use crate::config::OverlayConfig;
+use crate::events::RenderCommand;
 
-/// Create and run the overlay window.
+use renderer::{DrawItem, Renderer};
+use window::LayeredWindow;
+
+/// Canvas size. The window is fully click-through and transparent where empty,
+/// so an oversized canvas costs nothing and gives keycaps room to grow.
+const CANVAS_W: u32 = 960;
+const CANVAS_H: u32 = 160;
+
+/// A new press of the same key within this window of its release counts as a
+/// repeated tap (bumps the "×N" counter) rather than a fresh keycap.
+const TAP_WINDOW: Duration = Duration::from_millis(400);
+
+/// Target frame interval while keycaps are animating (~60fps).
+const FRAME: Duration = Duration::from_millis(16);
+
+/// Entrance animation: a keycap fades in over this long when first pressed.
+const FADE_IN: Duration = Duration::from_millis(80);
+
+/// Release animation: a released keycap fades out over this long.
+const FADE_OUT: Duration = Duration::from_millis(350);
+
+/// How far a keycap drifts upward over its fade-out, in pixels.
+const RISE_PX: f32 = 8.0;
+
+/// Safety net: if a key-up is somehow missed (e.g. focus stolen by the secure
+/// desktop), auto-release a key held longer than this so it can't stick forever.
+const MAX_HELD: Duration = Duration::from_secs(8);
+
+/// Whether a keycap's physical key is currently held or has been released.
+#[derive(Clone, Copy)]
+pub enum KeyState {
+    /// Key is down; the keycap stays lit and does not fade.
+    Held,
+    /// Key was released at this instant; the keycap fades out (after the minimum
+    /// dwell — see [`release_effective`]).
+    Released { at: Instant },
+}
+
+/// A single visible keystroke.
+pub struct Keycap {
+    /// Virtual-key code, used to match a release back to the keycap it ends.
+    pub vk: u32,
+    pub text: String,
+    /// When the key was pressed (drives the entrance fade-in and minimum dwell).
+    pub born: Instant,
+    pub state: KeyState,
+    /// Number of rapid taps coalesced into this keycap (shown as "×N" when > 1).
+    pub repeats: u32,
+}
+
+/// Create the overlay and run the winit event loop. Blocks until the loop exits.
 ///
-/// Blocks the calling thread (must be the main thread on Windows).
-pub fn run(_config: OverlayConfig) -> Result<()> {
-    // TODO Hito 2
+/// `event_loop` is built by the caller (on the main thread) so it can hand the
+/// `EventLoopProxy` to the logic thread before we take over.
+pub fn run(event_loop: EventLoop<RenderCommand>, config: OverlayConfig) -> Result<()> {
+    let mut app = OverlayApp::new(config);
+    event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+struct OverlayApp {
+    config: OverlayConfig,
+    window: Option<Window>,
+    layered: Option<LayeredWindow>,
+    renderer: Option<Renderer>,
+    keycaps: VecDeque<Keycap>,
+    /// Whether the last presented frame was empty, so we present exactly one
+    /// clearing frame when the overlay goes idle instead of redrawing forever.
+    last_empty: bool,
+}
+
+impl OverlayApp {
+    fn new(config: OverlayConfig) -> Self {
+        Self {
+            config,
+            window: None,
+            layered: None,
+            renderer: None,
+            keycaps: VecDeque::new(),
+            last_empty: true,
+        }
+    }
+
+    /// Create the window and its render/present resources. On failure we log and
+    /// ask the event loop to exit, since the overlay is the whole point.
+    fn create(&mut self, event_loop: &ActiveEventLoop) {
+        let attributes = Window::default_attributes()
+            .with_title("KeyCast Overlay")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(false) // we manage layering ourselves, not via DWM
+            .with_inner_size(PhysicalSize::new(CANVAS_W, CANVAS_H))
+            .with_position(PhysicalPosition::new(self.config.x, self.config.y))
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_skip_taskbar(true);
+
+        let window = match event_loop.create_window(attributes) {
+            Ok(w) => w,
+            Err(e) => {
+                log::error!("Failed to create overlay window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let hwnd = match raw_hwnd(&window) {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!("Could not obtain HWND for overlay: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        // SAFETY: hwnd belongs to the window we just created and own.
+        unsafe { window::apply_overlay_styles(hwnd) };
+
+        let layered = match unsafe { LayeredWindow::new(hwnd, CANVAS_W as i32, CANVAS_H as i32) } {
+            Ok(l) => l,
+            Err(e) => {
+                log::error!("Failed to set up layered window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let renderer = match Renderer::new(CANVAS_W, CANVAS_H, self.config.font_size) {
+            Ok(r) => r,
+            Err(e) => {
+                log::error!("Failed to initialize renderer: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        // Present one transparent frame so the window starts cleanly invisible.
+        // SAFETY: pixmap is freshly allocated at the layered window's size.
+        unsafe { layered.present(renderer.pixmap(), self.config.x, self.config.y) };
+
+        log::info!(
+            "Overlay ready at ({}, {}), {}x{}",
+            self.config.x,
+            self.config.y,
+            CANVAS_W,
+            CANVAS_H
+        );
+
+        self.window = Some(window);
+        self.layered = Some(layered);
+        self.renderer = Some(renderer);
+    }
+
+    /// Handle a key press. Auto-repeat (a key already held generates repeated
+    /// key-downs) is ignored. When `count_taps` is on, a quick re-tap of a
+    /// just-released key bumps its counter instead of stacking a new keycap.
+    fn press(&mut self, vk: u32, text: String, born: Instant) {
+        // Already held? It's auto-repeat — ignore.
+        if self
+            .keycaps
+            .iter()
+            .any(|k| k.vk == vk && matches!(k.state, KeyState::Held))
+        {
+            return;
+        }
+
+        // Rapid re-tap: coalesce only with the *most recent* keycap, and only if
+        // it's the same key. Pressing any other key makes it no longer the most
+        // recent, so the counter naturally resets — taps must be consecutive.
+        if self.config.count_taps {
+            if let Some(k) = self.keycaps.back_mut() {
+                if k.vk == vk {
+                    if let KeyState::Released { at } = k.state {
+                        if born.saturating_duration_since(at) < TAP_WINDOW {
+                            k.repeats += 1;
+                            k.state = KeyState::Held;
+                            k.born = born;
+                            k.text = text; // refresh in case case/modifiers changed
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.keycaps.push_back(Keycap {
+            vk,
+            text,
+            born,
+            state: KeyState::Held,
+            repeats: 1,
+        });
+        let max = self.config.max_keys.max(1);
+        while self.keycaps.len() > max {
+            self.keycaps.pop_front();
+        }
+    }
+
+    /// Handle a key release: transition the most recent still-held keycap for
+    /// this key into its released (fading) state.
+    fn release(&mut self, vk: u32, at: Instant) {
+        if let Some(kc) = self
+            .keycaps
+            .iter_mut()
+            .rev()
+            .find(|k| k.vk == vk && matches!(k.state, KeyState::Held))
+        {
+            kc.state = KeyState::Released { at };
+        }
+    }
+
+    /// Auto-release stuck held keys, then drop keycaps whose fade-out is complete.
+    fn prune(&mut self, now: Instant) {
+        for kc in self.keycaps.iter_mut() {
+            if matches!(kc.state, KeyState::Held)
+                && now.saturating_duration_since(kc.born) >= MAX_HELD
+            {
+                kc.state = KeyState::Released { at: now };
+            }
+        }
+        let duration = Duration::from_millis(self.config.duration_ms);
+        self.keycaps
+            .retain(|kc| match release_effective(kc, duration) {
+                Some(release) => now < release + FADE_OUT,
+                None => true, // still held
+            });
+    }
+
+    fn request_redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Render the current frame and present it.
+    fn redraw(&mut self) {
+        let now = Instant::now();
+        self.prune(now);
+
+        let (Some(renderer), Some(layered)) = (self.renderer.as_mut(), self.layered.as_ref())
+        else {
+            return;
+        };
+
+        let duration = Duration::from_millis(self.config.duration_ms);
+        let items: Vec<DrawItem> = self
+            .keycaps
+            .iter()
+            .map(|kc| {
+                let v = keycap_visual(kc, now, duration);
+                let text = if kc.repeats > 1 {
+                    format!("{}  \u{00d7}{}", kc.text, kc.repeats)
+                } else {
+                    kc.text.clone()
+                };
+                DrawItem {
+                    text,
+                    opacity: v.opacity,
+                    rise: v.rise,
+                    lit: v.lit,
+                }
+            })
+            .filter(|d| d.opacity > 0.0)
+            .collect();
+
+        let pixmap = renderer.render(&items, self.config.anchor);
+        // SAFETY: pixmap matches the layered window's dimensions.
+        unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+        self.last_empty = self.keycaps.is_empty();
+    }
+}
+
+impl ApplicationHandler<RenderCommand> for OverlayApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // Idle until a key arrives; the scheduler in `about_to_wait` takes over
+        // once there's something to animate.
+        event_loop.set_control_flow(ControlFlow::Wait);
+        if self.window.is_none() {
+            self.create(event_loop);
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => self.redraw(),
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, command: RenderCommand) {
+        match command {
+            RenderCommand::KeyDown {
+                vk_code,
+                text,
+                timestamp,
+            } => {
+                self.press(vk_code, text, timestamp);
+                self.request_redraw();
+            }
+            RenderCommand::KeyUp { vk_code, timestamp } => {
+                self.release(vk_code, timestamp);
+                self.request_redraw();
+            }
+            RenderCommand::Clear => {
+                self.keycaps.clear();
+                self.request_redraw();
+            }
+            RenderCommand::Reposition { x, y, .. } => {
+                // present() reads config.x/y every frame, so updating them here
+                // is enough to move the overlay. (Monitor mapping lands in Hito 4.)
+                self.config.x = x;
+                self.config.y = y;
+                self.request_redraw();
+            }
+            RenderCommand::Shutdown => event_loop.exit(),
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        self.prune(now);
+
+        if self.keycaps.is_empty() {
+            // Present one final transparent frame to wipe the overlay, then idle.
+            if !self.last_empty {
+                self.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+
+        // Animate continuously while anything is fading; otherwise wake exactly
+        // at the next state transition (dwell→fade, or the held safety timeout);
+        // if everything is static, idle until the next key event.
+        let duration = Duration::from_millis(self.config.duration_ms);
+        let mut animating = false;
+        let mut next_wake: Option<Instant> = None;
+        for kc in &self.keycaps {
+            if now < kc.born + FADE_IN {
+                animating = true; // entrance fade-in
+            }
+            match release_effective(kc, duration) {
+                Some(release) => {
+                    if now < release {
+                        next_wake = earliest(next_wake, release); // dwell -> fade
+                    } else if now < release + FADE_OUT {
+                        animating = true; // fading out
+                    }
+                }
+                None => next_wake = earliest(next_wake, kc.born + MAX_HELD),
+            }
+        }
+
+        if animating {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + FRAME));
+            self.request_redraw();
+        } else if let Some(t) = next_wake {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+/// A keycap's computed visual state for one frame.
+struct Visual {
+    opacity: f32,
+    rise: f32,
+    /// True while the key is held — drawn in the brighter "active" style.
+    lit: bool,
+}
+
+/// When a released keycap should *start* fading: not before it has been visible
+/// for the configured minimum dwell (`duration`), so quick taps stay readable
+/// while long holds linger until release. `None` while the key is still held.
+fn release_effective(kc: &Keycap, duration: Duration) -> Option<Instant> {
+    match kc.state {
+        KeyState::Released { at } => Some(at.max(kc.born + duration)),
+        KeyState::Held => None,
+    }
+}
+
+/// Compute a keycap's opacity, upward drift, and lit (held) state for `now`.
+fn keycap_visual(kc: &Keycap, now: Instant, duration: Duration) -> Visual {
+    let fade_in = (ms_since(kc.born, now) / FADE_IN.as_millis() as f32).clamp(0.0, 1.0);
+    match release_effective(kc, duration) {
+        None => Visual {
+            opacity: fade_in,
+            rise: 0.0,
+            lit: true,
+        },
+        Some(release) => {
+            if now < release {
+                // Released but still within the minimum dwell: solid, not lit.
+                Visual {
+                    opacity: fade_in,
+                    rise: 0.0,
+                    lit: false,
+                }
+            } else {
+                let fade_out =
+                    (1.0 - ms_since(release, now) / FADE_OUT.as_millis() as f32).clamp(0.0, 1.0);
+                Visual {
+                    opacity: fade_in.min(fade_out),
+                    rise: (1.0 - fade_out) * RISE_PX,
+                    lit: false,
+                }
+            }
+        }
+    }
+}
+
+/// Milliseconds elapsed from `earlier` to `now` (0 if `now` precedes it).
+fn ms_since(earlier: Instant, now: Instant) -> f32 {
+    now.saturating_duration_since(earlier).as_secs_f32() * 1000.0
+}
+
+/// The earlier of an optional instant and a candidate.
+fn earliest(current: Option<Instant>, candidate: Instant) -> Option<Instant> {
+    Some(match current {
+        Some(c) => c.min(candidate),
+        None => candidate,
+    })
+}
+
+/// Extract the Win32 `HWND` from a winit window via raw-window-handle.
+fn raw_hwnd(window: &Window) -> Result<HWND> {
+    match window.window_handle()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get() as HWND),
+        other => bail!("unexpected window handle variant: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::OverlayConfig;
+
+    const VK_A: u32 = 0x41;
+    const VK_B: u32 = 0x42;
+
+    // Default config has count_taps = true and max_keys = 8.
+    fn app() -> OverlayApp {
+        OverlayApp::new(OverlayConfig::default())
+    }
+
+    #[test]
+    fn consecutive_taps_coalesce_into_counter() {
+        let mut app = app();
+        let t = Instant::now();
+        app.press(VK_A, "a".into(), t);
+        app.release(VK_A, t);
+        app.press(VK_A, "a".into(), t); // same key again, within the tap window
+
+        assert_eq!(app.keycaps.len(), 1);
+        assert_eq!(app.keycaps.back().unwrap().repeats, 2);
+    }
+
+    #[test]
+    fn a_different_key_resets_the_counter() {
+        let mut app = app();
+        let t = Instant::now();
+        app.press(VK_A, "a".into(), t);
+        app.release(VK_A, t);
+        app.press(VK_B, "b".into(), t); // another key in between
+        app.release(VK_B, t);
+        app.press(VK_A, "a".into(), t); // back to A must NOT continue A's count
+
+        let last = app.keycaps.back().unwrap();
+        assert_eq!(last.vk, VK_A);
+        assert_eq!(
+            last.repeats, 1,
+            "counter must reset once a different key is pressed"
+        );
+    }
+
+    #[test]
+    fn autorepeat_while_held_does_not_stack() {
+        let mut app = app();
+        let t = Instant::now();
+        app.press(VK_A, "a".into(), t);
+        app.press(VK_A, "a".into(), t); // OS auto-repeat while still held
+
+        assert_eq!(app.keycaps.len(), 1);
+        assert_eq!(app.keycaps.back().unwrap().repeats, 1);
+    }
 }

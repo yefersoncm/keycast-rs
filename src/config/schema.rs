@@ -24,11 +24,29 @@ pub struct OverlayConfig {
     /// Style preset name (must match a registered style).
     pub style: String,
 
-    /// How long each keystroke label stays visible, in milliseconds.
+    /// How long each keystroke label stays visible, in milliseconds. Also the
+    /// minimum dwell: a quick tap stays this long before fading; a held key stays
+    /// until released.
     pub duration_ms: u64,
 
     /// Font size in pixels.
     pub font_size: u32,
+
+    /// Whether to show the produced character ("result") or the physical key
+    /// combination ("combination"). See [`LabelMode`].
+    pub label_mode: LabelMode,
+
+    /// Show modifier keys (Shift/Ctrl/Alt/Win) as their own keycap when pressed
+    /// alone. When false they appear only as a prefix on the next key.
+    pub show_modifiers_alone: bool,
+
+    /// Coalesce rapid repeated taps of the same key into a "×N" counter instead
+    /// of separate keycaps.
+    pub count_taps: bool,
+
+    /// Maximum number of keycaps shown at once. Set to 1 to show only the last
+    /// key/combination pressed.
+    pub max_keys: usize,
 }
 
 impl Default for OverlayConfig {
@@ -41,8 +59,24 @@ impl Default for OverlayConfig {
             style: "keycap".into(),
             duration_ms: 1500,
             font_size: 32,
+            label_mode: LabelMode::Result,
+            show_modifiers_alone: false,
+            count_taps: true,
+            max_keys: 8,
         }
     }
+}
+
+/// How a key is labeled on the overlay.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LabelMode {
+    /// Show the character the keys produced, with Shift/AltGr absorbed into it:
+    /// `~`, `A`, `!`. Plain shortcuts (Ctrl/Win) still show as combinations.
+    Result,
+    /// Always show the physical keys pressed with modifier prefixes: `AltGr++`,
+    /// `Shift+1`, `Ctrl+C`.
+    Combination,
 }
 
 /// How content is anchored inside the overlay window.

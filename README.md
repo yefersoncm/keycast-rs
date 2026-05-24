@@ -6,7 +6,11 @@ and lack proper privacy filtering for screen recordings.
 
 ## Status
 
-🚧 **Early development.** Currently at Hito 1 (keyboard hook). See [Roadmap](#roadmap).
+🚧 **Early development.** Hitos 1–3 complete: a system-wide keyboard hook feeds a
+transparent, click-through overlay that shows the keys you press as fading
+keycaps. Beyond the base milestones, labels are layout-aware (correct symbols,
+case, and AltGr on non-US keyboards) and keys reflect their physical
+press/release state. See [Roadmap](#roadmap).
 
 ## Why another keystroke visualizer?
 
@@ -25,8 +29,13 @@ in password managers and terminals).
 ## Planned features
 
 - ✅ System-wide low-level keyboard hook
-- ⏳ Transparent click-through overlay window
-- ⏳ Pixel-exact positioning, drag-to-position editor
+- ✅ Transparent click-through overlay window (per-pixel alpha, always on top)
+- ✅ Keystrokes shown as keycaps that fade out
+- ✅ Layout-aware labels: real symbols, upper/lowercase, and AltGr (e.g. `~`, `{`, `ñ`)
+- ✅ Press/release state — a held key stays lit until released, then fades
+- ✅ Configurable behavior: result vs. combination labels, lone-modifier display,
+  rapid-tap counter (`×N`), and max keys shown
+- 🟡 Positioning via config coordinates (drag-to-position editor still pending)
 - ⏳ Multi-monitor with proper virtual-coordinate handling
 - ⏳ Privacy modes: All / Hotkeys-only / Smart (per-app blocklist)
 - ⏳ Multiple visual styles (Minimal, Keycap, Pill)
@@ -78,15 +87,33 @@ $env:RUST_LOG="debug"; cargo run
 
 Configuration lives at `%APPDATA%\KeyCast\config.toml` and is auto-created on
 first run. You can edit it by hand — KeyCast tolerates malformed files and
-falls back to defaults rather than crashing.
+falls back to defaults rather than crashing. (A settings UI lands in Hito 5; for
+now the file is the source of truth, so edit it and restart.)
+
+Key options under `[overlay]`:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `x`, `y` | `100`, `100` | Overlay position in virtual-desktop coordinates. |
+| `anchor` | `BottomLeft` | Where the keycap row sits inside the overlay. |
+| `duration_ms` | `1500` | Minimum dwell: a tap stays this long before fading; a held key stays until released. |
+| `font_size` | `32` | Keycap text size in pixels. |
+| `label_mode` | `result` | `result` shows the produced character (`~`, `A`, `!`); `combination` shows the physical keys (`AltGr++`, `Shift+1`). |
+| `show_modifiers_alone` | `false` | Show Shift/Ctrl/Alt/Win/AltGr as their own keycap when pressed alone. |
+| `count_taps` | `true` | Coalesce consecutive rapid taps of the same key into `×N`. |
+| `max_keys` | `8` | Max keycaps shown at once. Set to `1` to show only the last key/combo. |
 
 ## Roadmap
 
 Each hito (milestone) leaves the project in a runnable state.
 
 - [x] **Hito 1** — Project skeleton + keyboard hook printing to stdout
-- [ ] **Hito 2** — Transparent click-through overlay window (no content yet)
-- [ ] **Hito 3** — Hook → overlay wired up, last keystroke shown on screen
+- [x] **Hito 2** — Transparent click-through overlay window (winit + tiny-skia,
+  presented with per-pixel alpha via `UpdateLayeredWindow`)
+- [x] **Hito 3** — Hook → overlay wired up, keystrokes shown on screen as fading
+  keycaps. Includes refinements beyond the original scope: layout-aware labels
+  (`ToUnicodeEx`), press/release "held" state, and the configurable behavior
+  flags listed under [Configuration](#configuration).
 - [ ] **Hito 4** — Multi-monitor support + drag-to-position
 - [ ] **Hito 5** — Settings UI (egui) + system tray icon
 - [ ] **Hito 6** — Privacy filters: Hotkeys mode + per-app blocklist

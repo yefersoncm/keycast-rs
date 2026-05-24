@@ -32,7 +32,15 @@ windows-sys = { version = "0.59", features = [
 # Window creation (cross-platform abstraction, we lean on its Win32 backend)
 winit = "0.30"
 
-# Software rendering (no GPU needed for keystroke overlay)
+# Raw HWND access from the winit window, so we can apply layered/click-through
+# extended styles and present via UpdateLayeredWindow. winit 0.30 uses 0.6.
+raw-window-handle = "0.6"
+
+# Software rendering (no GPU needed for keystroke overlay).
+# NOTE: not currently on the present path — softbuffer writes 0RGB and cannot do
+# per-pixel alpha on layered windows, which is what the fade effect needs. We
+# present the tiny-skia Pixmap via UpdateLayeredWindow instead (see overlay/window.rs).
+# Kept here for now; can be dropped if we never find a use for it.
 softbuffer = "0.4"
 
 # 2D graphics: text rendering, shapes, antialiasing

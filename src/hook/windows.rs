@@ -9,21 +9,20 @@
 //! ~300ms, Windows silently unhooks us as a self-defense measure. The message
 //! loop here is what keeps us alive.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossbeam_channel::Sender;
-use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::events::{HookEvent, Modifiers};
@@ -101,11 +100,20 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let is_up = matches!(wparam as u32, WM_KEYUP | WM_SYSKEYUP);
 
     if is_down || is_up {
+        let modifiers = read_modifier_state();
+        // CapsLock toggle state (low bit) and whether the AltGr (right Alt) key is
+        // down. Read once and threaded through so the label logic stays a pure,
+        // testable function of its inputs.
+        let caps_on = (GetKeyState(VK_CAPITAL as i32) & 0x0001) != 0;
+        let altgr = (GetKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0;
+        let vk = kb_struct.vkCode;
+        let scan = kb_struct.scanCode;
         let event = HookEvent {
-            vk_code: kb_struct.vkCode,
-            label: vk_to_label(kb_struct.vkCode),
+            vk_code: vk,
+            result_label: vk_to_label(vk, scan, modifiers, caps_on),
+            combo_label: combo_label(vk, scan, modifiers, caps_on, altgr),
             is_down,
-            modifiers: read_modifier_state(),
+            modifiers,
             timestamp: Instant::now(),
         };
 
@@ -144,50 +152,336 @@ unsafe fn read_modifier_state() -> Modifiers {
     }
 }
 
-/// Translate a Windows virtual-key code into a human-readable label.
+/// Build the full human-readable label for a key event, including any modifier
+/// prefixes (e.g. "Ctrl+C", "Win+→", "Shift+Tab").
 ///
-/// Only covers the common cases for Hito 1. We'll expand this in Hito 7 when
-/// styling work begins (e.g. distinguish numpad keys, render arrow glyphs, etc.).
-fn vk_to_label(vk: u32) -> String {
+/// The label is composed entirely here, where we have the full OS context (vk,
+/// scan code, layout, modifier state):
+///   - Lone modifiers and named non-text keys (Enter, F5, arrows, …) use a fixed
+///     name, with chord prefixes when other modifiers are held.
+///   - Text-producing keys are resolved to the *character they actually produce*
+///     on the active layout and modifier state via `ToUnicodeEx`. This gives the
+///     right case (a/A, ñ/Ñ per Shift+CapsLock), the right symbol (`{`, `!`), and
+///     handles AltGr — on a Spanish layout AltGr (= Ctrl+Alt) over the `+` key
+///     yields `~`, which we show as `~` rather than "Ctrl+Alt++".
+///   - When a text key is part of a real shortcut (Ctrl/Alt/Win, where no
+///     character is produced) we show the base key plus the modifier prefixes.
+fn vk_to_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool) -> String {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-    // Letters: A-Z map directly to VK codes 0x41..=0x5A
-    if (0x41..=0x5A).contains(&vk) {
-        return ((vk as u8) as char).to_string();
-    }
-
-    // Top-row numbers: 0-9 map to VK codes 0x30..=0x39
-    if (0x30..=0x39).contains(&vk) {
-        return ((vk as u8) as char).to_string();
-    }
-
-    // Function keys F1..F12
-    if (VK_F1 as u32..=VK_F12 as u32).contains(&vk) {
-        return format!("F{}", vk - VK_F1 as u32 + 1);
-    }
-
-    // Named special keys
+    // Lone modifier keys: bare name. (The logic thread skips these, but keep it
+    // correct so we never produce nonsense like "Ctrl+Ctrl".)
     match vk as u16 {
-        VK_SPACE => "Space".into(),
-        VK_RETURN => "Enter".into(),
-        VK_ESCAPE => "Esc".into(),
-        VK_TAB => "Tab".into(),
-        VK_BACK => "Backspace".into(),
-        VK_DELETE => "Delete".into(),
-        VK_INSERT => "Insert".into(),
-        VK_HOME => "Home".into(),
-        VK_END => "End".into(),
-        VK_PRIOR => "PageUp".into(),
-        VK_NEXT => "PageDown".into(),
-        VK_UP => "↑".into(),
-        VK_DOWN => "↓".into(),
-        VK_LEFT => "←".into(),
-        VK_RIGHT => "→".into(),
-        VK_LSHIFT | VK_RSHIFT | VK_SHIFT => "Shift".into(),
-        VK_LCONTROL | VK_RCONTROL | VK_CONTROL => "Ctrl".into(),
-        VK_LMENU | VK_RMENU | VK_MENU => "Alt".into(),
-        VK_LWIN | VK_RWIN => "Win".into(),
-        VK_CAPITAL => "CapsLock".into(),
-        _ => format!("VK_{:#X}", vk), // unknown keys: show hex code so we can identify them
+        VK_LSHIFT | VK_RSHIFT | VK_SHIFT => return "Shift".into(),
+        VK_LCONTROL | VK_RCONTROL | VK_CONTROL => return "Ctrl".into(),
+        VK_LMENU | VK_RMENU | VK_MENU => return "Alt".into(),
+        VK_LWIN | VK_RWIN => return "Win".into(),
+        _ => {}
+    }
+
+    // Function keys F1..F24 (with chord prefixes).
+    if (VK_F1 as u32..=VK_F24 as u32).contains(&vk) {
+        return with_prefixes(&format!("F{}", vk - VK_F1 as u32 + 1), mods);
+    }
+
+    // Other named non-text keys take priority over character translation (so Tab
+    // stays "Tab", not a literal tab character).
+    if let Some(name) = named_key(vk as u16) {
+        return with_prefixes(name, mods);
+    }
+
+    // Text-producing keys. Win is never part of a produced character, and a lone
+    // Alt (without Ctrl) is a menu/accelerator chord — in both cases we go
+    // straight to the chord form. Otherwise ask the OS what character the key
+    // produces under the current modifier state; if it yields one, the modifiers
+    // were consumed into it (plain typing, Shift, CapsLock, or AltGr) and we show
+    // just the character.
+    let force_chord = mods.win || (mods.alt && !mods.ctrl);
+    if !force_chord {
+        // SAFETY: valid vk/scan from a key event; the 0x4 flag keeps it read-only.
+        if let Some(ch) = unsafe { produced_char(vk, scan, mods, caps_on) } {
+            return ch;
+        }
+    }
+
+    // Shortcut on a text key (e.g. Ctrl+[): show the base key + modifier prefixes.
+    with_prefixes(&base_key_label(vk, scan, mods, caps_on), mods)
+}
+
+/// The base key character with letter-case applied (CapsLock XOR Shift), so combos
+/// like "Win+F" honor CapsLock. Symbols keep their unshifted form (Shift shows as
+/// a prefix instead of turning "[" into "{"). Shared by both label modes.
+fn base_key_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool) -> String {
+    let base = unsafe { base_char(vk, scan) }.unwrap_or_else(|| format!("VK_{:#X}", vk));
+    if !base.is_empty() && base.chars().all(char::is_alphabetic) {
+        if caps_on ^ mods.shift {
+            base.to_uppercase()
+        } else {
+            base
+        }
+    } else {
+        base
+    }
+}
+
+/// Build the "combination" label: always show the physical keys with modifier
+/// prefixes, with no Shift/AltGr absorption. AltGr renders as a single "AltGr+".
+fn combo_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool, altgr: bool) -> String {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+    // Lone modifiers: bare name (AltGr distinguished from a plain right Alt).
+    match vk as u16 {
+        VK_LSHIFT | VK_RSHIFT | VK_SHIFT => return "Shift".into(),
+        VK_LCONTROL | VK_RCONTROL | VK_CONTROL => return "Ctrl".into(),
+        VK_LMENU | VK_RMENU | VK_MENU => {
+            return if altgr { "AltGr".into() } else { "Alt".into() }
+        }
+        VK_LWIN | VK_RWIN => return "Win".into(),
+        _ => {}
+    }
+
+    let core = if (VK_F1 as u32..=VK_F24 as u32).contains(&vk) {
+        format!("F{}", vk - VK_F1 as u32 + 1)
+    } else if let Some(name) = named_key(vk as u16) {
+        name.to_string()
+    } else {
+        base_key_label(vk, scan, mods, caps_on)
+    };
+    with_mods(&core, mods, altgr)
+}
+
+/// Like [`with_prefixes`], but renders AltGr (Ctrl+Alt) as a single "AltGr+".
+fn with_mods(core: &str, mods: Modifiers, altgr: bool) -> String {
+    let mut s = String::new();
+    if mods.win {
+        s.push_str("Win+");
+    }
+    if altgr {
+        s.push_str("AltGr+");
+    } else {
+        if mods.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if mods.alt {
+            s.push_str("Alt+");
+        }
+    }
+    if mods.shift {
+        s.push_str("Shift+");
+    }
+    s.push_str(core);
+    s
+}
+
+/// Fixed display name for a named non-text key, or `None` if it isn't one.
+fn named_key(vk: u16) -> Option<&'static str> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    Some(match vk {
+        VK_SPACE => "Space",
+        VK_RETURN => "Enter",
+        VK_ESCAPE => "Esc",
+        VK_TAB => "Tab",
+        VK_BACK => "Backspace",
+        VK_DELETE => "Delete",
+        VK_INSERT => "Insert",
+        VK_HOME => "Home",
+        VK_END => "End",
+        VK_PRIOR => "PageUp",
+        VK_NEXT => "PageDown",
+        VK_UP => "↑",
+        VK_DOWN => "↓",
+        VK_LEFT => "←",
+        VK_RIGHT => "→",
+        VK_CAPITAL => "CapsLock",
+        VK_NUMLOCK => "NumLock",
+        VK_SNAPSHOT => "PrtSc",
+        VK_APPS => "Menu",
+        // 0xFF isn't a real assigned VK — Windows uses it as a placeholder. On
+        // many laptops the Fn key surfaces here; label it rather than showing a
+        // raw hex code. (Injected events can also use 0xFF, a rare false match.)
+        0xFF => "Fn",
+        _ => return None,
+    })
+}
+
+/// Prepend the held modifiers to `core` in a consistent order (Win, Ctrl, Alt,
+/// Shift), e.g. "Ctrl+Shift+Tab".
+fn with_prefixes(core: &str, mods: Modifiers) -> String {
+    let mut s = String::new();
+    if mods.win {
+        s.push_str("Win+");
+    }
+    if mods.ctrl {
+        s.push_str("Ctrl+");
+    }
+    if mods.alt {
+        s.push_str("Alt+");
+    }
+    if mods.shift {
+        s.push_str("Shift+");
+    }
+    s.push_str(core);
+    s
+}
+
+/// The character the key produces under the current modifier state (Shift, Ctrl,
+/// Alt for AltGr, and CapsLock). `None` for keys that don't yield a printable
+/// character (e.g. Ctrl+C, which translates to a control code).
+///
+/// SAFETY: valid vk/scan from a keyboard event.
+unsafe fn produced_char(vk: u32, scan: u32, mods: Modifiers, caps_on: bool) -> Option<String> {
+    translate(vk, scan, mods.shift, mods.ctrl, mods.alt, caps_on)
+}
+
+/// The unmodified (base) character for the key — what's printed on the keycap.
+///
+/// SAFETY: valid vk/scan from a keyboard event.
+unsafe fn base_char(vk: u32, scan: u32) -> Option<String> {
+    translate(vk, scan, false, false, false, false)
+}
+
+/// Run `ToUnicodeEx` for `vk`/`scan` under an explicit modifier state on the
+/// foreground window's keyboard layout. Returns a printable string or `None`.
+///
+/// SAFETY: valid vk/scan from a keyboard event.
+unsafe fn translate(vk: u32, scan: u32, shift: bool, ctrl: bool, alt: bool, caps: bool) -> Option<String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT};
+
+    // Use the foreground window's layout so per-app layouts resolve correctly.
+    let hwnd = GetForegroundWindow();
+    let thread_id = if hwnd.is_null() {
+        0
+    } else {
+        GetWindowThreadProcessId(hwnd, std::ptr::null_mut())
+    };
+    let hkl = GetKeyboardLayout(thread_id);
+
+    let mut key_state = [0u8; 256];
+    if shift {
+        key_state[VK_SHIFT as usize] = 0x80; // high bit = key down
+    }
+    if ctrl {
+        key_state[VK_CONTROL as usize] = 0x80;
+    }
+    if alt {
+        key_state[VK_MENU as usize] = 0x80; // Ctrl+Alt together = AltGr level
+    }
+    if caps {
+        key_state[VK_CAPITAL as usize] = 0x01; // low bit = toggled on
+    }
+
+    let mut buf = [0u16; 8];
+    // wFlags bit 2 (0x4): translate without modifying keyboard state. Critical so
+    // we don't consume the foreground app's dead keys (e.g. Spanish accents).
+    // Available since Windows 10 1607; we target Windows 11.
+    let n = ToUnicodeEx(vk, scan, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0x4, hkl);
+
+    if n > 0 {
+        let s = String::from_utf16_lossy(&buf[..n as usize]);
+        if !s.is_empty() && s.chars().all(|c| !c.is_control()) {
+            return Some(s);
+        }
+        return None;
+    }
+    if n == -1 {
+        // Dead key (e.g. accent): buf[0] holds the diacritic. Show it as-is.
+        if let Some(c) = char::from_u32(buf[0] as u32) {
+            if !c.is_control() {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW;
+
+    #[test]
+    fn named_keys_have_fixed_labels() {
+        let m = Modifiers::default();
+        assert_eq!(vk_to_label(0x0D, 0, m, false), "Enter"); // VK_RETURN
+        assert_eq!(vk_to_label(0x74, 0, m, false), "F5"); // VK_F5
+        assert_eq!(vk_to_label(0x25, 0, m, false), "←"); // VK_LEFT
+        assert_eq!(vk_to_label(0x1B, 0, m, false), "Esc"); // VK_ESCAPE
+    }
+
+    #[test]
+    fn letter_case_follows_shift_and_caps() {
+        let scan = unsafe { MapVirtualKeyW(0x41, 0) }; // 'A'
+        let plain = Modifiers::default();
+        let shifted = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(vk_to_label(0x41, scan, plain, false), "a"); // no caps, no shift
+        assert_eq!(vk_to_label(0x41, scan, plain, true), "A"); // CapsLock on
+        assert_eq!(vk_to_label(0x41, scan, shifted, false), "A"); // Shift
+    }
+
+    #[test]
+    fn chord_letter_honors_caps_and_shift() {
+        // Regression: Win+F must honor CapsLock/Shift in the chord path.
+        let scan = unsafe { MapVirtualKeyW(0x46, 0) }; // 'F'
+        let win = Modifiers {
+            win: true,
+            ..Default::default()
+        };
+        assert_eq!(vk_to_label(0x46, scan, win, true), "Win+F"); // CapsLock on
+        assert_eq!(vk_to_label(0x46, scan, win, false), "Win+f"); // CapsLock off
+    }
+
+    #[test]
+    fn ctrl_letter_is_a_chord() {
+        let m = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let scan = unsafe { MapVirtualKeyW(0x41, 0) };
+        let label = vk_to_label(0x41, scan, m, false);
+        assert!(label.starts_with("Ctrl+"), "expected a chord, got: {label:?}");
+    }
+
+    #[test]
+    fn digit_resolves_to_character_not_hex() {
+        let m = Modifiers::default();
+        let scan = unsafe { MapVirtualKeyW(0x31, 0) }; // '1'
+        let label = vk_to_label(0x31, scan, m, false);
+        assert!(!label.starts_with("VK_"), "digit fell back to hex: {label:?}");
+    }
+
+    #[test]
+    fn fn_key_is_labeled() {
+        let m = Modifiers::default();
+        assert_eq!(vk_to_label(0xFF, 0, m, false), "Fn");
+        assert_eq!(combo_label(0xFF, 0, m, false, false), "Fn");
+    }
+
+    #[test]
+    fn combination_mode_keeps_modifiers_visible() {
+        // Shift+1 in combination mode shows the keys, not the produced symbol.
+        let scan = unsafe { MapVirtualKeyW(0x31, 0) }; // '1'
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let label = combo_label(0x31, scan, shift, false, false);
+        assert!(label.starts_with("Shift+"), "got {label:?}");
+    }
+
+    #[test]
+    fn combination_mode_renders_altgr() {
+        // AltGr shows as a single "AltGr+", not "Ctrl+Alt+".
+        let scan = unsafe { MapVirtualKeyW(0x31, 0) };
+        let m = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let label = combo_label(0x31, scan, m, false, true);
+        assert!(label.starts_with("AltGr+"), "got {label:?}");
+        assert!(!label.contains("Ctrl"), "AltGr must not show Ctrl: {label:?}");
     }
 }

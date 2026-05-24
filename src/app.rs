@@ -1,31 +1,31 @@
 //! Application coordinator.
 //!
-//! Wires together the three main concerns of the app:
-//!   1. The keyboard hook (runs in its own thread because Win32 requires it)
-//!   2. The overlay window (runs on the main thread because winit/Windows require it)
-//!   3. The settings UI and tray icon (also on the main thread, multiplexed with overlay)
+//! Wires together the three threads from the README:
+//!   1. Hook thread     — installs WH_KEYBOARD_LL, emits `HookEvent`s.
+//!   2. Logic thread    — filters events and composes display labels, forwarding
+//!                        `RenderCommand`s into the overlay via the winit proxy.
+//!   3. Overlay (main)  — runs the winit event loop and draws the keycaps.
 //!
-//! Communication between hook -> app uses crossbeam channels. The app applies
-//! filters, builds render commands, and forwards them to the overlay.
+//! The winit `EventLoop` must be built and run on the main thread, and its
+//! `EventLoopProxy` is how the logic thread injects keystrokes into the loop —
+//! so the proxy plays the role of the README's "RenderCommand channel".
 
 use anyhow::Result;
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{unbounded, Receiver};
+use winit::event_loop::{EventLoop, EventLoopProxy};
 
-use crate::config::Config;
+use crate::config::{Config, LabelMode};
 use crate::events::{HookEvent, RenderCommand};
+use crate::filter::Filter;
 
 pub fn run(config: Config) -> Result<()> {
     log::info!("App coordinator starting");
 
-    // Channel from hook thread -> main app logic
+    // Channel: hook thread -> logic thread.
     let (hook_tx, hook_rx) = unbounded::<HookEvent>();
 
-    // Channel from app logic -> overlay renderer
-    let (render_tx, _render_rx) = unbounded::<RenderCommand>();
-
-    // Spawn the keyboard hook on its own thread.
-    // WH_KEYBOARD_LL requires a thread with a message pump, so the hook
-    // module handles GetMessage() internally and never returns until we ask it to.
+    // Spawn the keyboard hook on its own thread. WH_KEYBOARD_LL requires a
+    // thread with a message pump, which the hook module owns internally.
     let hook_handle = std::thread::Builder::new()
         .name("keycast-hook".into())
         .spawn(move || {
@@ -33,28 +33,115 @@ pub fn run(config: Config) -> Result<()> {
                 log::error!("Hook thread crashed: {:?}", e);
             }
         })?;
-
     log::info!("Hook thread spawned");
 
-    // TODO Hito 3: spawn logic thread that:
-    //   - reads from hook_rx
-    //   - applies filters from config (privacy mode, app blocklist)
-    //   - emits RenderCommands to render_tx
-    //
-    // TODO Hito 2: initialize overlay window on the main thread
-    //   - winit EventLoop with WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
-    //   - reads from render_rx
-    //   - draws keystrokes using tiny-skia + softbuffer
-    //
-    // TODO Hito 5: tray icon + settings UI
+    // Build the event loop on the main thread; its proxy is how other threads
+    // feed render commands into the overlay.
+    let event_loop = EventLoop::<RenderCommand>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
 
-    // For now: drain hook events to stdout so we can verify the hook works at all (Hito 1)
-    log::info!("Listening for keystrokes (Ctrl+C to exit)...");
-    while let Ok(event) = hook_rx.recv() {
-        log::info!("Key event: {:?}", event);
+    // Debug aid (set KEYCAST_SELFTEST=1): feed a few keycaps straight into the
+    // overlay via the proxy, bypassing the keyboard hook. Lets us verify the
+    // live on-screen present path independently of input capture.
+    if std::env::var_os("KEYCAST_SELFTEST").is_some() {
+        let test_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            use std::time::{Duration, Instant};
+            std::thread::sleep(Duration::from_millis(800));
+            // Press each key, hold it briefly (visible "held" state), then release
+            // it (fade-out) — exercising the full press/release path.
+            for (vk_code, label) in [(0x41, "a"), (0x53, "Ctrl+S"), (0x1B, "Esc"), (0x26, "↑")] {
+                let _ = test_proxy.send_event(RenderCommand::KeyDown {
+                    vk_code,
+                    text: label.to_string(),
+                    timestamp: Instant::now(),
+                });
+                std::thread::sleep(Duration::from_millis(450));
+                let _ = test_proxy.send_event(RenderCommand::KeyUp {
+                    vk_code,
+                    timestamp: Instant::now(),
+                });
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
     }
 
+    // Spawn the logic thread: applies privacy filters and turns raw key events
+    // into display labels, then forwards them to the overlay.
+    let filter = Filter::new(config.filter.mode, config.filter.app_blocklist.clone());
+    let label_mode = config.overlay.label_mode;
+    let show_modifiers_alone = config.overlay.show_modifiers_alone;
+    let logic_handle = std::thread::Builder::new()
+        .name("keycast-logic".into())
+        .spawn(move || logic_loop(hook_rx, filter, proxy, label_mode, show_modifiers_alone))?;
+    log::info!("Logic thread spawned");
+
+    // Run the overlay on the main thread. Blocks until the event loop exits.
+    log::info!("Starting overlay event loop");
+    crate::overlay::run(event_loop, config.overlay)?;
+
+    // Best-effort join on shutdown. (Graceful teardown of the hook arrives with
+    // the tray's Quit action in Hito 5; for now the loop runs until killed.)
+    let _ = logic_handle.join();
     let _ = hook_handle.join();
-    let _ = config; // suppress unused warning until we wire it in
     Ok(())
+}
+
+/// The logic thread: read hook events, filter them, pick the configured label,
+/// and forward press/release commands to the overlay.
+fn logic_loop(
+    hook_rx: Receiver<HookEvent>,
+    filter: Filter,
+    proxy: EventLoopProxy<RenderCommand>,
+    label_mode: LabelMode,
+    show_modifiers_alone: bool,
+) {
+    while let Ok(mut event) = hook_rx.recv() {
+        // Lone modifiers normally surface only as a prefix on the next key; show
+        // them as their own keycap only when the user opted in.
+        if is_modifier_vk(event.vk_code) && !show_modifiers_alone {
+            continue;
+        }
+
+        let text = match label_mode {
+            LabelMode::Result => std::mem::take(&mut event.result_label),
+            LabelMode::Combination => std::mem::take(&mut event.combo_label),
+        };
+
+        let command = if event.is_down {
+            // A press only reaches the overlay if it passes the privacy filter.
+            if !filter.allows(&event) {
+                continue;
+            }
+            log::debug!("key down -> overlay: {:?}", text);
+            RenderCommand::KeyDown {
+                vk_code: event.vk_code,
+                text,
+                timestamp: event.timestamp,
+            }
+        } else {
+            // Releases are always forwarded (unfiltered) so the overlay can let
+            // go of a held key it's showing; an unmatched release is harmless.
+            RenderCommand::KeyUp {
+                vk_code: event.vk_code,
+                timestamp: event.timestamp,
+            }
+        };
+
+        if proxy.send_event(command).is_err() {
+            // Event loop is gone — overlay closed. Nothing left to do.
+            break;
+        }
+    }
+    log::debug!("Logic thread exiting (hook channel closed)");
+}
+
+/// True if `vk` is itself a modifier key (Ctrl/Shift/Alt/Win, any side).
+fn is_modifier_vk(vk: u32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    const MODS: &[u16] = &[
+        VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU,
+        VK_RMENU, VK_LWIN, VK_RWIN,
+    ];
+    MODS.iter().any(|&m| m as u32 == vk)
 }

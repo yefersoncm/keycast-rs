@@ -16,8 +16,13 @@ pub struct HookEvent {
     /// Windows virtual-key code (VK_*). Useful for filtering by key category.
     pub vk_code: u32,
 
-    /// Human-readable label, e.g. "A", "Ctrl", "F5", "Space".
-    pub label: String,
+    /// Label in "result" mode: the character the keys produced, with Shift/AltGr
+    /// absorbed (e.g. `~`, `A`, `!`); plain shortcuts stay as combos (`Ctrl+C`).
+    pub result_label: String,
+
+    /// Label in "combination" mode: the physical keys with modifier prefixes
+    /// (e.g. `AltGr++`, `Shift+1`, `Ctrl+C`). The overlay picks per config.
+    pub combo_label: String,
 
     /// True if this is a key-down event, false for key-up.
     /// (Most overlays only render key-down, but we forward both for flexibility.)
@@ -51,9 +56,19 @@ impl Modifiers {
 /// Commands sent from app logic to the overlay renderer.
 #[derive(Debug, Clone)]
 pub enum RenderCommand {
-    /// Show a keystroke label on the overlay.
-    Show {
+    /// A key was pressed. The overlay shows it in a "held" state until the
+    /// matching `KeyUp` arrives. `vk_code` identifies the physical key so the
+    /// release can be matched even if the modifier state changed in between.
+    KeyDown {
+        vk_code: u32,
         text: String,
+        timestamp: Instant,
+    },
+
+    /// A key was released. The overlay transitions the matching held key to its
+    /// "released" state and begins fading it out.
+    KeyUp {
+        vk_code: u32,
         timestamp: Instant,
     },
 

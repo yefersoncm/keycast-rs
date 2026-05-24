@@ -1,0 +1,6 @@
+# Rust build output
+/target
+
+# Local debug/run artifacts from manual test sessions (redirected stdout/stderr,
+# captured PIDs). Not part of the project.
+/live-keys.*
