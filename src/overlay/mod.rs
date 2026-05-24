@@ -22,15 +22,16 @@ use anyhow::{bail, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId, WindowLevel};
 
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::config::OverlayConfig;
+use crate::config::{Anchor, OverlayConfig};
 use crate::events::RenderCommand;
+use crate::monitors;
 
 use renderer::{DrawItem, Renderer};
 use window::LayeredWindow;
@@ -94,6 +95,9 @@ pub fn run(event_loop: EventLoop<RenderCommand>, config: OverlayConfig) -> Resul
 
 struct OverlayApp {
     config: OverlayConfig,
+    /// Effective content anchor for the current frame: the configured anchor in
+    /// free mode, or `Center` when positioned on a grid cell (keys centered).
+    anchor: Anchor,
     window: Option<Window>,
     layered: Option<LayeredWindow>,
     renderer: Option<Renderer>,
@@ -101,23 +105,101 @@ struct OverlayApp {
     /// Whether the last presented frame was empty, so we present exactly one
     /// clearing frame when the overlay goes idle instead of redrawing forever.
     last_empty: bool,
+    /// Drag-to-position state (only used when `config.drag_enabled`).
+    dragging: bool,
+    /// Cursor-to-overlay offset captured when a drag starts.
+    drag_offset: (i32, i32),
+    /// Overlay position when the drag started, to detect whether it actually moved.
+    drag_start: (i32, i32),
 }
 
 impl OverlayApp {
     fn new(config: OverlayConfig) -> Self {
         Self {
+            anchor: config.anchor,
             config,
             window: None,
             layered: None,
             renderer: None,
             keycaps: VecDeque::new(),
             last_empty: true,
+            dragging: false,
+            drag_offset: (0, 0),
+            drag_start: (0, 0),
         }
     }
 
     /// Create the window and its render/present resources. On failure we log and
     /// ask the event loop to exit, since the overlay is the whole point.
     fn create(&mut self, event_loop: &ActiveEventLoop) {
+        // Resolve the start position against the monitors actually connected.
+        match monitors::enumerate() {
+            Ok(mons) => {
+                for m in &mons {
+                    log::info!(
+                        "Monitor {} {}x{} @ ({}, {}){}",
+                        m.id,
+                        m.width,
+                        m.height,
+                        m.x,
+                        m.y,
+                        if m.is_primary { " [primary]" } else { "" }
+                    );
+                }
+
+                if (1..=9).contains(&self.config.grid_cell) {
+                    // Grid mode: place on the chosen 3x3 cell of the target
+                    // monitor, with the keycaps centered in that cell.
+                    let target = mons
+                        .iter()
+                        .find(|m| m.id == self.config.monitor_id)
+                        .or_else(|| mons.iter().find(|m| m.is_primary))
+                        .or_else(|| mons.first());
+                    if let Some(m) = target {
+                        let (x, y) =
+                            monitors::grid_cell_position(m, self.config.grid_cell, CANVAS_W, CANVAS_H);
+                        self.config.x = x;
+                        self.config.y = y;
+                        self.config.monitor_id = m.id.clone();
+                        self.anchor = Anchor::Center;
+                        log::info!(
+                            "Grid cell {} on {}: keys centered, overlay at ({}, {})",
+                            self.config.grid_cell,
+                            m.id,
+                            x,
+                            y
+                        );
+                    }
+                } else {
+                    // Free mode: keep the saved position, but rescue it onto a
+                    // connected monitor if it's off-screen.
+                    let (nx, ny, id) = monitors::place(
+                        &mons,
+                        self.config.x,
+                        self.config.y,
+                        CANVAS_W,
+                        CANVAS_H,
+                        &self.config.monitor_id,
+                    );
+                    if (nx, ny) != (self.config.x, self.config.y) {
+                        log::info!(
+                            "Saved position ({}, {}) is off-screen; moved to ({}, {}) on {}",
+                            self.config.x,
+                            self.config.y,
+                            nx,
+                            ny,
+                            id
+                        );
+                    }
+                    self.config.x = nx;
+                    self.config.y = ny;
+                    self.config.monitor_id = id;
+                    self.anchor = self.config.anchor;
+                }
+            }
+            Err(e) => log::warn!("Monitor enumeration failed: {e}; using saved position as-is"),
+        }
+
         let attributes = Window::default_attributes()
             .with_title("KeyCast Overlay")
             .with_decorations(false)
@@ -146,8 +228,10 @@ impl OverlayApp {
             }
         };
 
-        // SAFETY: hwnd belongs to the window we just created and own.
-        unsafe { window::apply_overlay_styles(hwnd) };
+        // SAFETY: hwnd belongs to the window we just created and own. When drag
+        // is enabled the window must NOT be click-through, so it can catch the
+        // mouse on the handle/keycaps.
+        unsafe { window::apply_overlay_styles(hwnd, !self.config.drag_enabled) };
 
         let layered = match unsafe { LayeredWindow::new(hwnd, CANVAS_W as i32, CANVAS_H as i32) } {
             Ok(l) => l,
@@ -167,21 +251,22 @@ impl OverlayApp {
             }
         };
 
-        // Present one transparent frame so the window starts cleanly invisible.
-        // SAFETY: pixmap is freshly allocated at the layered window's size.
-        unsafe { layered.present(renderer.pixmap(), self.config.x, self.config.y) };
-
         log::info!(
-            "Overlay ready at ({}, {}), {}x{}",
+            "Overlay ready at ({}, {}), {}x{} (drag {})",
             self.config.x,
             self.config.y,
             CANVAS_W,
-            CANVAS_H
+            CANVAS_H,
+            if self.config.drag_enabled { "enabled" } else { "disabled" }
         );
 
         self.window = Some(window);
         self.layered = Some(layered);
         self.renderer = Some(renderer);
+
+        // Present the initial frame — transparent, or the drag handle if dragging
+        // is enabled.
+        self.redraw();
     }
 
     /// Handle a key press. Auto-repeat (a key already held generates repeated
@@ -296,10 +381,46 @@ impl OverlayApp {
             .filter(|d| d.opacity > 0.0)
             .collect();
 
-        let pixmap = renderer.render(&items, self.config.anchor);
+        let pixmap = renderer.render(&items, self.anchor, self.config.drag_enabled);
         // SAFETY: pixmap matches the layered window's dimensions.
         unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+        // Once the idle frame (handle, or transparent) is presented it persists,
+        // so we can stop redrawing until the next event.
         self.last_empty = self.keycaps.is_empty();
+    }
+
+    /// Persist the current overlay position to disk after a drag. Switches to
+    /// free positioning (clears the grid cell) and records the monitor it ended on.
+    fn persist_position(&mut self) {
+        if let Ok(mons) = monitors::enumerate() {
+            let cx = self.config.x + CANVAS_W as i32 / 2;
+            let cy = self.config.y + CANVAS_H as i32 / 2;
+            if let Some(m) = monitors::monitor_at(&mons, cx, cy)
+                .or_else(|| monitors::monitor_at(&mons, self.config.x, self.config.y))
+            {
+                self.config.monitor_id = m.id.clone();
+            }
+        }
+        self.config.grid_cell = 0;
+
+        match crate::config::Config::load_or_default() {
+            Ok(mut cfg) => {
+                cfg.overlay.x = self.config.x;
+                cfg.overlay.y = self.config.y;
+                cfg.overlay.grid_cell = 0;
+                cfg.overlay.monitor_id = self.config.monitor_id.clone();
+                match cfg.save() {
+                    Ok(()) => log::info!(
+                        "Saved overlay position ({}, {}) on {}",
+                        self.config.x,
+                        self.config.y,
+                        self.config.monitor_id
+                    ),
+                    Err(e) => log::error!("Failed to save position: {e}"),
+                }
+            }
+            Err(e) => log::error!("Failed to load config to save position: {e}"),
+        }
     }
 }
 
@@ -322,6 +443,35 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.redraw(),
+
+            // Drag-to-position (only when enabled and the window isn't click-through).
+            WindowEvent::MouseInput { state, button, .. }
+                if self.config.drag_enabled && button == MouseButton::Left =>
+            {
+                match state {
+                    ElementState::Pressed => {
+                        // SAFETY: always safe to query the cursor.
+                        let (cx, cy) = unsafe { window::cursor_pos() };
+                        self.drag_offset = (cx - self.config.x, cy - self.config.y);
+                        self.drag_start = (self.config.x, self.config.y);
+                        self.dragging = true;
+                    }
+                    ElementState::Released => {
+                        self.dragging = false;
+                        if (self.config.x, self.config.y) != self.drag_start {
+                            self.persist_position();
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { .. } if self.dragging => {
+                // SAFETY: always safe to query the cursor.
+                let (cx, cy) = unsafe { window::cursor_pos() };
+                self.config.x = cx - self.drag_offset.0;
+                self.config.y = cy - self.drag_offset.1;
+                self.request_redraw();
+            }
+
             _ => {}
         }
     }

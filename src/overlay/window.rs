@@ -30,25 +30,30 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// Add the extended styles that turn a normal winit window into a transparent,
-/// click-through, always-on-top overlay, then show it without taking focus.
+/// always-on-top overlay, then show it without taking focus.
+///
+/// `click_through` adds `WS_EX_TRANSPARENT` so clicks pass straight through;
+/// pass `false` to let the window receive mouse input on its opaque pixels (so
+/// the overlay can be dragged).
 ///
 /// SAFETY: `hwnd` must be a valid window handle owned by this process (it comes
 /// straight from the winit window we just created).
-pub unsafe fn apply_overlay_styles(hwnd: HWND) {
+pub unsafe fn apply_overlay_styles(hwnd: HWND, click_through: bool) {
     let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    let extended = current
-        | WS_EX_LAYERED
-        | WS_EX_TRANSPARENT
-        | WS_EX_TOPMOST
-        | WS_EX_TOOLWINDOW
-        | WS_EX_NOACTIVATE;
+    let mut extended =
+        current | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if click_through {
+        extended |= WS_EX_TRANSPARENT;
+    } else {
+        extended &= !WS_EX_TRANSPARENT;
+    }
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, extended as isize);
 
     // SWP_FRAMECHANGED makes the new ex-style take effect; pin to the top of the
@@ -66,6 +71,16 @@ pub unsafe fn apply_overlay_styles(hwnd: HWND) {
     // SW_SHOWNOACTIVATE: visible but never grabs the foreground. The window stays
     // invisible until the first UpdateLayeredWindow anyway.
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+}
+
+/// Current cursor position in virtual-desktop (physical) coordinates — the same
+/// space `UpdateLayeredWindow` positions in, so it's reliable for dragging.
+///
+/// SAFETY: always safe to call.
+pub unsafe fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    (p.x, p.y)
 }
 
 /// Owns the GDI resources used to blit a premultiplied-alpha bitmap to a layered

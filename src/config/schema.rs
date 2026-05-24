@@ -47,6 +47,15 @@ pub struct OverlayConfig {
     /// Maximum number of keycaps shown at once. Set to 1 to show only the last
     /// key/combination pressed.
     pub max_keys: usize,
+
+    /// Predefined position on a 3x3 grid of the target monitor: `1` = top-left …
+    /// `5` = center … `9` = bottom-right. `0` = free (use `x`/`y`). When set, the
+    /// keycaps are centered in that grid cell.
+    pub grid_cell: u8,
+
+    /// Whether the overlay can be dragged to a custom position. Disable (e.g. via
+    /// the `--dragDisabled` launch flag) to lock it and avoid accidental moves.
+    pub drag_enabled: bool,
 }
 
 impl Default for OverlayConfig {
@@ -63,6 +72,8 @@ impl Default for OverlayConfig {
             show_modifiers_alone: false,
             count_taps: true,
             max_keys: 8,
+            grid_cell: 0,
+            drag_enabled: true,
         }
     }
 }

@@ -68,92 +68,92 @@ impl Renderer {
         })
     }
 
-    /// The canvas. Valid after a `render` call (or transparent before the first).
-    pub fn pixmap(&self) -> &Pixmap {
-        &self.pixmap
-    }
-
     /// Draw the given keycaps (turned into [`DrawItem`]s by the overlay's state
     /// machine) and return the resulting canvas. Items with opacity 0 are skipped
     /// by the caller; we tolerate stragglers.
-    pub fn render(&mut self, items: &[DrawItem], anchor: Anchor) -> &Pixmap {
+    pub fn render(&mut self, items: &[DrawItem], anchor: Anchor, show_handle: bool) -> &Pixmap {
         // Always start from a fully transparent canvas.
         self.pixmap.fill(Color::TRANSPARENT);
-        if items.is_empty() {
-            return &self.pixmap;
-        }
 
-        // Make sure every glyph we need is cached.
-        for item in items {
-            for ch in item.text.chars() {
-                self.ensure_glyph(ch);
-            }
-        }
-
-        // Measure and lay out.
-        let widths: Vec<f32> = items.iter().map(|it| self.measure(&it.text)).collect();
-        let text_height = self.line.ascent - self.line.descent;
-        let keycap_h = text_height + 2.0 * PAD_Y;
-        let canvas_w = self.pixmap.width() as f32;
-        let canvas_h = self.pixmap.height() as f32;
-
-        let total_w: f32 =
-            widths.iter().map(|w| w + 2.0 * PAD_X).sum::<f32>() + GAP * (items.len() as f32 - 1.0);
-
-        let mut x = horizontal_start(anchor, canvas_w, total_w);
-        let row_y = vertical_start(anchor, canvas_h, keycap_h);
-
-        // Draw. Borrow the canvas, glyph cache and metrics as disjoint fields so
-        // the borrow checker lets us read glyphs while mutating pixels.
-        let pixmap = &mut self.pixmap;
-        let glyphs = &self.glyphs;
-        let ascent = self.line.ascent;
-
-        for (item, text_w) in items.iter().zip(widths.iter()) {
-            let keycap_w = text_w + 2.0 * PAD_X;
-            let top = row_y - item.rise;
-
-            // A held key is drawn brighter with an accent border; a released one
-            // uses the dim resting style.
-            let (bg, border_color, border_w) = if item.lit {
-                (
-                    Color::from_rgba8(40, 42, 52, scale_alpha(240, item.opacity)),
-                    Color::from_rgba8(96, 165, 250, scale_alpha(235, item.opacity)),
-                    2.0,
-                )
-            } else {
-                (
-                    Color::from_rgba8(24, 24, 27, scale_alpha(230, item.opacity)),
-                    Color::from_rgba8(82, 82, 90, scale_alpha(160, item.opacity)),
-                    1.5,
-                )
-            };
-            fill_round_rect(pixmap, x, top, keycap_w, keycap_h, RADIUS, bg);
-            stroke_round_rect(pixmap, x, top, keycap_w, keycap_h, RADIUS, border_w, border_color);
-
-            // Text, vertically centered on the baseline.
-            let baseline = top + PAD_Y + ascent;
-            let mut pen = x + PAD_X;
-            for ch in item.text.chars() {
-                if let Some(g) = glyphs.get(&ch) {
-                    let gx = (pen + g.metrics.xmin as f32).round() as i32;
-                    let gy =
-                        (baseline - g.metrics.ymin as f32 - g.metrics.height as f32).round() as i32;
-                    composite_mask(
-                        pixmap,
-                        &g.coverage,
-                        g.metrics.width,
-                        g.metrics.height,
-                        gx,
-                        gy,
-                        (238, 238, 242),
-                        item.opacity,
-                    );
-                    pen += g.metrics.advance_width;
+        if !items.is_empty() {
+            // Make sure every glyph we need is cached.
+            for item in items {
+                for ch in item.text.chars() {
+                    self.ensure_glyph(ch);
                 }
             }
 
-            x += keycap_w + GAP;
+            // Measure and lay out.
+            let widths: Vec<f32> = items.iter().map(|it| self.measure(&it.text)).collect();
+            let text_height = self.line.ascent - self.line.descent;
+            let keycap_h = text_height + 2.0 * PAD_Y;
+            let canvas_w = self.pixmap.width() as f32;
+            let canvas_h = self.pixmap.height() as f32;
+
+            let total_w: f32 = widths.iter().map(|w| w + 2.0 * PAD_X).sum::<f32>()
+                + GAP * (items.len() as f32 - 1.0);
+
+            let mut x = horizontal_start(anchor, canvas_w, total_w);
+            let row_y = vertical_start(anchor, canvas_h, keycap_h);
+
+            // Draw. Borrow the canvas, glyph cache and metrics as disjoint fields
+            // so the borrow checker lets us read glyphs while mutating pixels.
+            let pixmap = &mut self.pixmap;
+            let glyphs = &self.glyphs;
+            let ascent = self.line.ascent;
+
+            for (item, text_w) in items.iter().zip(widths.iter()) {
+                let keycap_w = text_w + 2.0 * PAD_X;
+                let top = row_y - item.rise;
+
+                // A held key is drawn brighter with an accent border; a released
+                // one uses the dim resting style.
+                let (bg, border_color, border_w) = if item.lit {
+                    (
+                        Color::from_rgba8(40, 42, 52, scale_alpha(240, item.opacity)),
+                        Color::from_rgba8(96, 165, 250, scale_alpha(235, item.opacity)),
+                        2.0,
+                    )
+                } else {
+                    (
+                        Color::from_rgba8(24, 24, 27, scale_alpha(230, item.opacity)),
+                        Color::from_rgba8(82, 82, 90, scale_alpha(160, item.opacity)),
+                        1.5,
+                    )
+                };
+                fill_round_rect(pixmap, x, top, keycap_w, keycap_h, RADIUS, bg);
+                stroke_round_rect(pixmap, x, top, keycap_w, keycap_h, RADIUS, border_w, border_color);
+
+                // Text, vertically centered on the baseline.
+                let baseline = top + PAD_Y + ascent;
+                let mut pen = x + PAD_X;
+                for ch in item.text.chars() {
+                    if let Some(g) = glyphs.get(&ch) {
+                        let gx = (pen + g.metrics.xmin as f32).round() as i32;
+                        let gy = (baseline - g.metrics.ymin as f32 - g.metrics.height as f32)
+                            .round() as i32;
+                        composite_mask(
+                            pixmap,
+                            &g.coverage,
+                            g.metrics.width,
+                            g.metrics.height,
+                            gx,
+                            gy,
+                            (238, 238, 242),
+                            item.opacity,
+                        );
+                        pen += g.metrics.advance_width;
+                    }
+                }
+
+                x += keycap_w + GAP;
+            }
+        }
+
+        // The drag handle is always shown while dragging is enabled, so there's a
+        // grab target even when no keys are visible.
+        if show_handle {
+            draw_handle(&mut self.pixmap);
         }
 
         &self.pixmap
@@ -228,6 +228,33 @@ fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.quad_to(x, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+/// Draw the small drag handle (a chip with a 2x3 grip of dots) at the top-left
+/// of the canvas. Its opaque pixels give the user something to grab to move the
+/// overlay, even when no keys are visible. Drawn with shapes only (no font).
+fn draw_handle(pixmap: &mut Pixmap) {
+    let (x, y, w, h) = (MARGIN, MARGIN, 34.0, 26.0);
+    fill_round_rect(pixmap, x, y, w, h, 6.0, Color::from_rgba8(40, 42, 52, 180));
+    stroke_round_rect(pixmap, x, y, w, h, 6.0, 1.5, Color::from_rgba8(96, 165, 250, 200));
+
+    let dot = Color::from_rgba8(175, 185, 205, 220);
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    for col in 0..2 {
+        for row in 0..3 {
+            let dx = cx + (col as f32 - 0.5) * 8.0;
+            let dy = cy + (row as f32 - 1.0) * 7.0;
+            let mut pb = PathBuilder::new();
+            pb.push_circle(dx, dy, 1.7);
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(dot);
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
 }
 
 fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
@@ -368,7 +395,7 @@ mod tests {
             DrawItem { text: "Enter".into(), opacity: 0.45, rise: 4.5, lit: false },
         ];
 
-        let pixmap = renderer.render(&items, Anchor::BottomLeft);
+        let pixmap = renderer.render(&items, Anchor::BottomLeft, false);
 
         // The canvas must contain visible pixels, otherwise nothing rendered.
         let opaque = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();

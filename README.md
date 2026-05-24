@@ -35,8 +35,8 @@ in password managers and terminals).
 - ✅ Press/release state — a held key stays lit until released, then fades
 - ✅ Configurable behavior: result vs. combination labels, lone-modifier display,
   rapid-tap counter (`×N`), and max keys shown
-- 🟡 Positioning via config coordinates (drag-to-position editor still pending)
-- ⏳ Multi-monitor with proper virtual-coordinate handling
+- ✅ Pixel-exact positioning: drag-to-position + a 3×3 grid of presets per monitor
+- ✅ Multi-monitor with virtual-coordinate handling (off-screen positions recovered)
 - ⏳ Privacy modes: All / Hotkeys-only / Smart (per-app blocklist)
 - ⏳ Multiple visual styles (Minimal, Keycap, Pill)
 - ⏳ Settings UI with live preview
@@ -102,6 +102,8 @@ Key options under `[overlay]`:
 | `show_modifiers_alone` | `false` | Show Shift/Ctrl/Alt/Win/AltGr as their own keycap when pressed alone. |
 | `count_taps` | `true` | Coalesce consecutive rapid taps of the same key into `×N`. |
 | `max_keys` | `8` | Max keycaps shown at once. Set to `1` to show only the last key/combo. |
+| `grid_cell` | `0` | `1`–`9` snaps the overlay to a 3×3 grid cell of the monitor (keys centered in the cell); `0` = free positioning via `x`/`y`. |
+| `drag_enabled` | `true` | Allow dragging the overlay to a custom spot (a grab handle is shown). Disable to lock it. |
 
 ### How keys are labeled
 
@@ -124,6 +126,27 @@ dead keys (e.g. accents).
   `PgUp`). The `Fn` key (which Windows reports as the unassigned code `0xFF`) is
   labeled `Fn` instead of a raw hex code.
 
+### Positioning
+
+The overlay can sit anywhere across your monitors (virtual-desktop coordinates;
+an off-screen saved position is rescued onto a connected monitor at startup).
+Two complementary ways to place it:
+
+- **3×3 grid presets** — each monitor is divided into 9 cells; set `grid_cell`
+  (`1` = top-left … `5` = center … `9` = bottom-right) and the keys are centered
+  in that cell. The position re-centers automatically if the resolution changes.
+- **Free drag** — when `drag_enabled`, a small grab handle appears; drag it to
+  place the overlay anywhere. The position is saved and switches to free mode.
+
+For quick experiments these can be set as **launch flags** (session-only,
+override the config):
+
+```pwsh
+cargo run -- --5            # snap to grid cell 5 (center)
+cargo run -- --free         # free positioning (use saved x/y)
+cargo run -- --dragDisabled # lock position (no handle, fully click-through)
+```
+
 ## Roadmap
 
 Each hito (milestone) leaves the project in a runnable state.
@@ -135,7 +158,10 @@ Each hito (milestone) leaves the project in a runnable state.
   keycaps. Includes refinements beyond the original scope: layout-aware labels
   (`ToUnicodeEx`), press/release "held" state, and the configurable behavior
   flags listed under [Configuration](#configuration).
-- [ ] **Hito 4** — Multi-monitor support + drag-to-position
+- [x] **Hito 4** — Multi-monitor support (real enumeration + off-screen recovery),
+  drag-to-position via a grab handle, and a 3×3 grid of preset positions per
+  monitor. Configurable via `grid_cell`/`drag_enabled` or launch flags
+  (`--1`..`--9`, `--free`, `--dragDisabled`).
 - [ ] **Hito 5** — Settings UI (egui) + system tray icon
 - [ ] **Hito 6** — Privacy filters: Hotkeys mode + per-app blocklist
 - [ ] **Hito 7** — Style presets with live preview
