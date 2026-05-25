@@ -27,3 +27,12 @@ pub fn run(tx: Sender<HookEvent>) -> Result<()> {
         anyhow::bail!("KeyCast-rs currently only supports Windows");
     }
 }
+
+/// Ask the running hook thread to stop and uninstall the hook. Used for a clean
+/// shutdown (e.g. the tray's Quit). No-op if the hook isn't running.
+pub fn request_stop() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::request_stop();
+    }
+}

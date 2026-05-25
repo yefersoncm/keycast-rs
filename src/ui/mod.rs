@@ -1,12 +1,10 @@
 //! Settings UI and system tray icon.
 //!
-//! Implementation in Hito 5:
-//!   - eframe/egui window for settings (monitor picker, style preview,
-//!     filter mode dropdown, hotkey capture, etc.)
-//!   - tray-icon crate for the system tray with right-click menu
-//!   - "Edit position" button that puts the overlay in drag mode
-
-#![allow(dead_code)]
+//! Hito 5 lands this in increments:
+//!   - 5a (done): [`tray`] — system tray icon + right-click menu (privacy
+//!     pause, clean Quit).
+//!   - 5b: eframe/egui settings window (separate process, see `--settings`).
+//!   - 5c: live config reload + global hotkeys; "Editar posición" wiring.
 
 pub mod position_editor;
 pub mod tray;

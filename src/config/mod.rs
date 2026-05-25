@@ -8,8 +8,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::filter::FilterMode;
-
 mod schema;
 pub use schema::*;
 

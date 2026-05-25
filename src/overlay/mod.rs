@@ -16,10 +16,13 @@ pub mod styles;
 pub mod window;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tray_icon::menu::MenuEvent;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -32,6 +35,7 @@ use windows_sys::Win32::Foundation::HWND;
 use crate::config::{Anchor, OverlayConfig};
 use crate::events::RenderCommand;
 use crate::monitors;
+use crate::ui::tray::Tray;
 
 use renderer::{DrawItem, Renderer};
 use window::LayeredWindow;
@@ -90,9 +94,14 @@ pub struct Keycap {
 /// Create the overlay and run the winit event loop. Blocks until the loop exits.
 ///
 /// `event_loop` is built by the caller (on the main thread) so it can hand the
-/// `EventLoopProxy` to the logic thread before we take over.
-pub fn run(event_loop: EventLoop<RenderCommand>, config: OverlayConfig) -> Result<()> {
-    let mut app = OverlayApp::new(config);
+/// `EventLoopProxy` to the logic thread before we take over. `paused` is the
+/// shared privacy switch the tray's "Mostrar teclas" toggle flips.
+pub fn run(
+    event_loop: EventLoop<RenderCommand>,
+    config: OverlayConfig,
+    paused: Arc<AtomicBool>,
+) -> Result<()> {
+    let mut app = OverlayApp::new(config, paused);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -115,10 +124,15 @@ struct OverlayApp {
     drag_offset: (i32, i32),
     /// Overlay position when the drag started, to detect whether it actually moved.
     drag_start: (i32, i32),
+    /// Shared privacy switch; the tray toggles it and the logic thread reads it.
+    paused: Arc<AtomicBool>,
+    /// System tray icon and menu. Created on `resumed` (must be on this thread);
+    /// `None` if creation failed (the overlay still runs without it).
+    tray: Option<Tray>,
 }
 
 impl OverlayApp {
-    fn new(config: OverlayConfig) -> Self {
+    fn new(config: OverlayConfig, paused: Arc<AtomicBool>) -> Self {
         Self {
             anchor: config.anchor,
             config,
@@ -130,6 +144,34 @@ impl OverlayApp {
             dragging: false,
             drag_offset: (0, 0),
             drag_start: (0, 0),
+            paused,
+            tray: None,
+        }
+    }
+
+    /// Drain tray menu clicks and act on them. Polled each loop turn; clicks
+    /// arrive as messages on this thread, so the winit pump wakes us to handle
+    /// them here alongside the drag polling.
+    fn poll_tray(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == tray.quit_id {
+                log::info!("Tray: Salir");
+                event_loop.exit();
+            } else if event.id == tray.show_keys_id {
+                // muda already flipped the checkmark, so this is the new state:
+                // checked = showing keys, hence paused = !checked.
+                let showing = tray.show_keys_item.is_checked();
+                self.paused.store(!showing, Ordering::Relaxed);
+                log::info!("Tray: Mostrar teclas = {showing}");
+                if !showing {
+                    // Pausing: drop anything currently on screen immediately.
+                    self.keycaps.clear();
+                    self.request_redraw();
+                }
+            }
         }
     }
 
@@ -476,6 +518,16 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         if self.window.is_none() {
             self.create(event_loop);
         }
+        // Create the tray here: tray-icon requires a running message loop on the
+        // creating thread, which we now have. A failure isn't fatal — the overlay
+        // works without a tray (just no clean Quit / pause toggle).
+        if self.tray.is_none() {
+            let showing = !self.paused.load(Ordering::Relaxed);
+            match Tray::build(showing) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => log::error!("Tray icon unavailable: {e:?}"),
+            }
+        }
     }
 
     fn window_event(
@@ -526,6 +578,9 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         self.prune(now);
+
+        // React to tray menu clicks (Quit / pause toggle).
+        self.poll_tray(event_loop);
 
         // Drive dragging by polling the mouse (reliable regardless of focus).
         if self.config.drag_enabled {
@@ -656,7 +711,7 @@ mod tests {
 
     // Default config has count_taps = true and max_keys = 8.
     fn app() -> OverlayApp {
-        OverlayApp::new(OverlayConfig::default())
+        OverlayApp::new(OverlayConfig::default(), Arc::new(AtomicBool::new(false)))
     }
 
     #[test]

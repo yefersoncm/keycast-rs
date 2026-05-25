@@ -5,6 +5,9 @@
 //!   2. The current foreground application (blocklist)
 //!   3. A runtime privacy toggle (instant on/off via hotkey)
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::events::HookEvent;
@@ -35,27 +38,23 @@ impl Default for FilterMode {
 pub struct Filter {
     mode: FilterMode,
     app_blocklist: Vec<String>,
-    privacy_paused: bool, // toggled by global hotkey
+    /// Runtime privacy switch, shared with the tray (and later a global hotkey).
+    /// When set, no events pass — the overlay goes silent without restarting.
+    paused: Arc<AtomicBool>,
 }
 
 impl Filter {
-    pub fn new(mode: FilterMode, app_blocklist: Vec<String>) -> Self {
+    pub fn new(mode: FilterMode, app_blocklist: Vec<String>, paused: Arc<AtomicBool>) -> Self {
         Self {
             mode,
             app_blocklist,
-            privacy_paused: false,
+            paused,
         }
-    }
-
-    /// Toggle the runtime privacy switch. When paused, no events pass.
-    pub fn toggle_pause(&mut self) -> bool {
-        self.privacy_paused = !self.privacy_paused;
-        self.privacy_paused
     }
 
     /// Decide whether the given event should be shown on the overlay.
     pub fn allows(&self, event: &HookEvent) -> bool {
-        if self.privacy_paused {
+        if self.paused.load(Ordering::Relaxed) {
             return false;
         }
 

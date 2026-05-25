@@ -6,11 +6,13 @@ and lack proper privacy filtering for screen recordings.
 
 ## Status
 
-🚧 **Early development.** Hitos 1–3 complete: a system-wide keyboard hook feeds a
+🚧 **Early development.** Hitos 1–4 complete: a system-wide keyboard hook feeds a
 transparent, click-through overlay that shows the keys you press as fading
-keycaps. Beyond the base milestones, labels are layout-aware (correct symbols,
-case, and AltGr on non-US keyboards) and keys reflect their physical
-press/release state. See [Roadmap](#roadmap).
+keycaps, positionable anywhere across multiple monitors. A system-tray icon
+provides a privacy pause and a clean quit (Hito 5, in progress). Beyond the base
+milestones, labels are layout-aware (correct symbols, case, and AltGr on non-US
+keyboards) and keys reflect their physical press/release state. See
+[Roadmap](#roadmap).
 
 ## Why another keystroke visualizer?
 
@@ -37,10 +39,10 @@ in password managers and terminals).
   rapid-tap counter (`×N`), and max keys shown
 - ✅ Pixel-exact positioning: drag-to-position + a 3×3 grid of presets per monitor
 - ✅ Multi-monitor with virtual-coordinate handling (off-screen positions recovered)
+- ✅ System tray with quick toggles (pause keystrokes, clean quit)
 - ⏳ Privacy modes: All / Hotkeys-only / Smart (per-app blocklist)
 - ⏳ Multiple visual styles (Minimal, Keycap, Pill)
 - ⏳ Settings UI with live preview
-- ⏳ System tray with quick toggles
 - ⏳ Global hotkey to instantly pause/resume
 
 ## Architecture
@@ -162,7 +164,11 @@ Each hito (milestone) leaves the project in a runnable state.
   drag-to-position via a grab handle, and a 3×3 grid of preset positions per
   monitor. Configurable via `grid_cell`/`drag_enabled` or launch flags
   (`--1`..`--9`, `--free`, `--dragDisabled`).
-- [ ] **Hito 5** — Settings UI (egui) + system tray icon
+- [ ] **Hito 5** — Settings UI (egui) + system tray icon. *In progress:* the
+  tray icon landed — right-click for a "Mostrar teclas" privacy pause and a clean
+  **Salir** (uninstalls the hook and joins the worker threads). Next: the egui
+  settings window, run as a separate `--settings` process that edits
+  `config.toml` and is applied live.
 - [ ] **Hito 6** — Privacy filters: Hotkeys mode + per-app blocklist
 - [ ] **Hito 7** — Style presets with live preview
 - [ ] **Hito 8** — Polish: auto-start option, portable .exe distribution

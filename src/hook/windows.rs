@@ -11,18 +11,20 @@
 
 use anyhow::Result;
 use crossbeam_channel::Sender;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::events::{HookEvent, Modifiers};
@@ -30,6 +32,25 @@ use crate::events::{HookEvent, Modifiers};
 // The hook callback can't capture variables, so the sender lives in a static.
 // OnceLock gives us thread-safe lazy initialization without needing unsafe.
 static SENDER: OnceLock<Sender<HookEvent>> = OnceLock::new();
+
+// Win32 thread id of the hook thread, captured once the message loop owns it.
+// Lets another thread (e.g. the tray's Quit) post WM_QUIT to unblock GetMessageW
+// so the hook uninstalls and the thread exits cleanly. 0 = not yet running.
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Ask the hook thread to stop: posts WM_QUIT to its message queue, ending the
+/// `GetMessageW` loop so it unhooks and returns. Safe to call before the thread
+/// has started (no-op) or more than once.
+pub fn request_stop() {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        // SAFETY: PostThreadMessageW accepts any thread id; a stale/invalid id
+        // just returns FALSE without side effects.
+        unsafe {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
+}
 
 /// Install the low-level keyboard hook and run the message loop.
 ///
@@ -57,6 +78,10 @@ pub fn run(tx: Sender<HookEvent>) -> Result<()> {
     }
 
     log::info!("Keyboard hook installed (handle={:p})", hook);
+
+    // Record our thread id so `request_stop` can post WM_QUIT here on shutdown.
+    // SAFETY: GetCurrentThreadId is always safe.
+    HOOK_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
 
     // Message pump. Without this, Windows uninstalls our hook after a timeout.
     // SAFETY: standard Win32 message loop, MSG is zeroed before each call.

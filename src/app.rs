@@ -10,8 +10,11 @@
 //! `EventLoopProxy` is how the logic thread injects keystrokes into the loop —
 //! so the proxy plays the role of the README's "RenderCommand channel".
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use anyhow::Result;
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{select, unbounded, Receiver};
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
 use crate::config::{Config, LabelMode};
@@ -23,6 +26,15 @@ pub fn run(config: Config) -> Result<()> {
 
     // Channel: hook thread -> logic thread.
     let (hook_tx, hook_rx) = unbounded::<HookEvent>();
+
+    // Channel: main thread -> logic thread, to stop it on shutdown. The hook's
+    // Sender lives in a 'static, so closing the hook never drops `hook_tx`;
+    // without this signal the logic thread would block on `recv` forever.
+    let (shutdown_tx, shutdown_rx) = unbounded::<()>();
+
+    // Runtime privacy switch, shared by the logic thread's filter and the tray's
+    // "Mostrar teclas" toggle (and later a global hotkey).
+    let paused = Arc::new(AtomicBool::new(false));
 
     // Spawn the keyboard hook on its own thread. WH_KEYBOARD_LL requires a
     // thread with a message pump, which the hook module owns internally.
@@ -68,72 +80,112 @@ pub fn run(config: Config) -> Result<()> {
 
     // Spawn the logic thread: applies privacy filters and turns raw key events
     // into display labels, then forwards them to the overlay.
-    let filter = Filter::new(config.filter.mode, config.filter.app_blocklist.clone());
+    let filter = Filter::new(
+        config.filter.mode,
+        config.filter.app_blocklist.clone(),
+        paused.clone(),
+    );
     let label_mode = config.overlay.label_mode;
     let show_modifiers_alone = config.overlay.show_modifiers_alone;
     let logic_handle = std::thread::Builder::new()
         .name("keycast-logic".into())
-        .spawn(move || logic_loop(hook_rx, filter, proxy, label_mode, show_modifiers_alone))?;
+        .spawn(move || {
+            logic_loop(
+                hook_rx,
+                shutdown_rx,
+                filter,
+                proxy,
+                label_mode,
+                show_modifiers_alone,
+            )
+        })?;
     log::info!("Logic thread spawned");
 
-    // Run the overlay on the main thread. Blocks until the event loop exits.
+    // Run the overlay on the main thread. Blocks until the event loop exits
+    // (tray Quit or the window closing).
     log::info!("Starting overlay event loop");
-    crate::overlay::run(event_loop, config.overlay)?;
+    crate::overlay::run(event_loop, config.overlay, paused.clone())?;
 
-    // Best-effort join on shutdown. (Graceful teardown of the hook arrives with
-    // the tray's Quit action in Hito 5; for now the loop runs until killed.)
+    // Clean shutdown: stop the hook thread (posts WM_QUIT so it unhooks) and the
+    // logic thread (via the shutdown channel), then join both.
+    log::info!("Overlay exited; shutting down worker threads");
+    crate::hook::request_stop();
+    let _ = shutdown_tx.send(());
     let _ = logic_handle.join();
     let _ = hook_handle.join();
+    log::info!("KeyCast shut down cleanly");
     Ok(())
 }
 
 /// The logic thread: read hook events, filter them, pick the configured label,
-/// and forward press/release commands to the overlay.
+/// and forward press/release commands to the overlay. Exits on the shutdown
+/// signal, a closed hook channel, or a closed overlay loop.
 fn logic_loop(
     hook_rx: Receiver<HookEvent>,
+    shutdown_rx: Receiver<()>,
     filter: Filter,
     proxy: EventLoopProxy<RenderCommand>,
     label_mode: LabelMode,
     show_modifiers_alone: bool,
 ) {
-    while let Ok(mut event) = hook_rx.recv() {
-        // Lone modifiers normally surface only as a prefix on the next key; show
-        // them as their own keycap only when the user opted in.
-        if is_modifier_vk(event.vk_code) && !show_modifiers_alone {
-            continue;
-        }
-
-        let text = match label_mode {
-            LabelMode::Result => std::mem::take(&mut event.result_label),
-            LabelMode::Combination => std::mem::take(&mut event.combo_label),
-        };
-
-        let command = if event.is_down {
-            // A press only reaches the overlay if it passes the privacy filter.
-            if !filter.allows(&event) {
-                continue;
+    loop {
+        select! {
+            recv(shutdown_rx) -> _ => break,
+            recv(hook_rx) -> msg => {
+                let event = match msg {
+                    Ok(e) => e,
+                    Err(_) => break, // hook channel closed
+                };
+                if let Some(command) =
+                    to_command(event, &filter, label_mode, show_modifiers_alone)
+                {
+                    if proxy.send_event(command).is_err() {
+                        break; // overlay event loop is gone
+                    }
+                }
             }
-            log::debug!("key down -> overlay: {:?}", text);
-            RenderCommand::KeyDown {
-                vk_code: event.vk_code,
-                text,
-                timestamp: event.timestamp,
-            }
-        } else {
-            // Releases are always forwarded (unfiltered) so the overlay can let
-            // go of a held key it's showing; an unmatched release is harmless.
-            RenderCommand::KeyUp {
-                vk_code: event.vk_code,
-                timestamp: event.timestamp,
-            }
-        };
-
-        if proxy.send_event(command).is_err() {
-            // Event loop is gone — overlay closed. Nothing left to do.
-            break;
         }
     }
-    log::debug!("Logic thread exiting (hook channel closed)");
+    log::debug!("Logic thread exiting");
+}
+
+/// Turn a raw hook event into the overlay command it should produce, or `None`
+/// if it should be dropped (lone modifier the user opted out of, or a press the
+/// privacy filter rejects). Releases are always forwarded so the overlay can let
+/// go of a held key; an unmatched release is harmless.
+fn to_command(
+    mut event: HookEvent,
+    filter: &Filter,
+    label_mode: LabelMode,
+    show_modifiers_alone: bool,
+) -> Option<RenderCommand> {
+    // Lone modifiers normally surface only as a prefix on the next key; show
+    // them as their own keycap only when the user opted in.
+    if is_modifier_vk(event.vk_code) && !show_modifiers_alone {
+        return None;
+    }
+
+    let text = match label_mode {
+        LabelMode::Result => std::mem::take(&mut event.result_label),
+        LabelMode::Combination => std::mem::take(&mut event.combo_label),
+    };
+
+    if event.is_down {
+        if !filter.allows(&event) {
+            return None;
+        }
+        log::debug!("key down -> overlay: {:?}", text);
+        Some(RenderCommand::KeyDown {
+            vk_code: event.vk_code,
+            text,
+            timestamp: event.timestamp,
+        })
+    } else {
+        Some(RenderCommand::KeyUp {
+            vk_code: event.vk_code,
+            timestamp: event.timestamp,
+        })
+    }
 }
 
 /// True if `vk` is itself a modifier key (Ctrl/Shift/Alt/Win, any side).
