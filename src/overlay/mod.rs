@@ -22,7 +22,7 @@ use anyhow::{bail, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId, WindowLevel};
@@ -47,6 +47,10 @@ const TAP_WINDOW: Duration = Duration::from_millis(400);
 
 /// Target frame interval while keycaps are animating (~60fps).
 const FRAME: Duration = Duration::from_millis(16);
+
+/// While drag is enabled but idle, poll the mouse this often to notice the start
+/// of a drag (cheap; only happens when `drag_enabled`).
+const POLL_IDLE: Duration = Duration::from_millis(40);
 
 /// Entrance animation: a keycap fades in over this long when first pressed.
 const FADE_IN: Duration = Duration::from_millis(80);
@@ -422,6 +426,46 @@ impl OverlayApp {
             Err(e) => log::error!("Failed to load config to save position: {e}"),
         }
     }
+
+    /// Drive dragging by polling the global mouse state. Called periodically while
+    /// `drag_enabled` (see [`window::left_button_down`]). This avoids relying on
+    /// winit mouse events, which a background topmost window doesn't get reliably.
+    fn poll_drag(&mut self) {
+        // SAFETY: both queries are always safe.
+        let down = unsafe { window::left_button_down() };
+        let (cx, cy) = unsafe { window::cursor_pos() };
+
+        if self.dragging {
+            if down {
+                self.config.x = cx - self.drag_offset.0;
+                self.config.y = cy - self.drag_offset.1;
+                self.request_redraw();
+            } else {
+                self.dragging = false;
+                let moved = (self.config.x, self.config.y) != self.drag_start;
+                log::debug!("drag end: moved={moved}");
+                if moved {
+                    self.persist_position();
+                }
+            }
+        } else if down && self.cursor_on_handle(cx, cy) {
+            self.dragging = true;
+            self.drag_offset = (cx - self.config.x, cy - self.config.y);
+            self.drag_start = (self.config.x, self.config.y);
+            log::debug!("drag start: cursor ({cx}, {cy})");
+        }
+    }
+
+    /// Whether `(cx, cy)` (virtual-desktop coords) falls on the drag handle.
+    fn cursor_on_handle(&self, cx: i32, cy: i32) -> bool {
+        let pad = 4;
+        let hx = self.config.x + renderer::HANDLE_X as i32;
+        let hy = self.config.y + renderer::HANDLE_Y as i32;
+        cx >= hx - pad
+            && cx <= hx + renderer::HANDLE_W as i32 + pad
+            && cy >= hy - pad
+            && cy <= hy + renderer::HANDLE_H as i32 + pad
+    }
 }
 
 impl ApplicationHandler<RenderCommand> for OverlayApp {
@@ -440,38 +484,12 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // Mouse-driven dragging is handled by polling in `about_to_wait` (see
+        // `poll_drag`) rather than winit events, because a topmost no-activate
+        // window doesn't receive mouse events reliably while in the background.
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.redraw(),
-
-            // Drag-to-position (only when enabled and the window isn't click-through).
-            WindowEvent::MouseInput { state, button, .. }
-                if self.config.drag_enabled && button == MouseButton::Left =>
-            {
-                match state {
-                    ElementState::Pressed => {
-                        // SAFETY: always safe to query the cursor.
-                        let (cx, cy) = unsafe { window::cursor_pos() };
-                        self.drag_offset = (cx - self.config.x, cy - self.config.y);
-                        self.drag_start = (self.config.x, self.config.y);
-                        self.dragging = true;
-                    }
-                    ElementState::Released => {
-                        self.dragging = false;
-                        if (self.config.x, self.config.y) != self.drag_start {
-                            self.persist_position();
-                        }
-                    }
-                }
-            }
-            WindowEvent::CursorMoved { .. } if self.dragging => {
-                // SAFETY: always safe to query the cursor.
-                let (cx, cy) = unsafe { window::cursor_pos() };
-                self.config.x = cx - self.drag_offset.0;
-                self.config.y = cy - self.drag_offset.1;
-                self.request_redraw();
-            }
-
             _ => {}
         }
     }
@@ -509,20 +527,16 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         let now = Instant::now();
         self.prune(now);
 
-        if self.keycaps.is_empty() {
-            // Present one final transparent frame to wipe the overlay, then idle.
-            if !self.last_empty {
-                self.request_redraw();
-            }
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
+        // Drive dragging by polling the mouse (reliable regardless of focus).
+        if self.config.drag_enabled {
+            self.poll_drag();
         }
 
-        // Animate continuously while anything is fading; otherwise wake exactly
-        // at the next state transition (dwell→fade, or the held safety timeout);
-        // if everything is static, idle until the next key event.
+        // A drag or any fading keycap needs ~60fps ticks; otherwise we wake only
+        // at the next state transition (dwell→fade / held safety timeout), plus a
+        // slow poll while drag is enabled so a click can start a drag.
         let duration = Duration::from_millis(self.config.duration_ms);
-        let mut animating = false;
+        let mut animating = self.dragging;
         let mut next_wake: Option<Instant> = None;
         for kc in &self.keycaps {
             if now < kc.born + FADE_IN {
@@ -540,13 +554,25 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             }
         }
 
+        // Present the idle frame (handle, or transparent) once when nothing moves.
+        if !animating && self.keycaps.is_empty() && !self.last_empty {
+            self.request_redraw();
+        }
+
         if animating {
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + FRAME));
-            self.request_redraw();
-        } else if let Some(t) = next_wake {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
+            // While dragging, poll_drag already requested any needed redraw.
+            if !self.dragging {
+                self.request_redraw();
+            }
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            if self.config.drag_enabled {
+                next_wake = earliest(next_wake, now + POLL_IDLE);
+            }
+            match next_wake {
+                Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+                None => event_loop.set_control_flow(ControlFlow::Wait),
+            }
         }
     }
 }

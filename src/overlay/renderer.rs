@@ -28,6 +28,13 @@ const GAP: f32 = 10.0; // space between adjacent keycaps
 const MARGIN: f32 = 16.0; // gap from the canvas edge
 const RADIUS: f32 = 10.0; // keycap corner radius
 
+// Drag handle geometry, relative to the canvas top-left. Public so the overlay
+// can hit-test the cursor against it for polling-based dragging.
+pub const HANDLE_X: f32 = MARGIN;
+pub const HANDLE_Y: f32 = MARGIN;
+pub const HANDLE_W: f32 = 34.0;
+pub const HANDLE_H: f32 = 26.0;
+
 /// A glyph rasterized at the renderer's fixed font size.
 struct Glyph {
     metrics: Metrics,
@@ -234,7 +241,7 @@ fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 /// of the canvas. Its opaque pixels give the user something to grab to move the
 /// overlay, even when no keys are visible. Drawn with shapes only (no font).
 fn draw_handle(pixmap: &mut Pixmap) {
-    let (x, y, w, h) = (MARGIN, MARGIN, 34.0, 26.0);
+    let (x, y, w, h) = (HANDLE_X, HANDLE_Y, HANDLE_W, HANDLE_H);
     fill_round_rect(pixmap, x, y, w, h, 6.0, Color::from_rgba8(40, 42, 52, 180));
     stroke_round_rect(pixmap, x, y, w, h, 6.0, 1.5, Color::from_rgba8(96, 165, 250, 200));
 

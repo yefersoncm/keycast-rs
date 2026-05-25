@@ -29,6 +29,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -81,6 +82,16 @@ pub unsafe fn cursor_pos() -> (i32, i32) {
     let mut p = POINT { x: 0, y: 0 };
     GetCursorPos(&mut p);
     (p.x, p.y)
+}
+
+/// Whether the primary (left) mouse button is currently held, read from the
+/// global async key state. Works regardless of which window has focus, so we can
+/// drive the drag by polling instead of relying on winit delivering mouse events
+/// to a background, no-activate, topmost window (which it doesn't do reliably).
+///
+/// SAFETY: always safe to call.
+pub unsafe fn left_button_down() -> bool {
+    (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
 }
 
 /// Owns the GDI resources used to blit a premultiplied-alpha bitmap to a layered
