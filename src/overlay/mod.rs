@@ -16,9 +16,10 @@ pub mod styles;
 pub mod window;
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -55,6 +56,14 @@ const FRAME: Duration = Duration::from_millis(16);
 /// While drag is enabled but idle, poll the mouse this often to notice the start
 /// of a drag (cheap; only happens when `drag_enabled`).
 const POLL_IDLE: Duration = Duration::from_millis(40);
+
+/// How often (at most) to re-check the monitor layout for hot-plug/unplug
+/// changes, so the overlay can move off a monitor that's been disconnected.
+const MONITOR_POLL: Duration = Duration::from_millis(1500);
+
+/// How often (at most) to check `config.toml`'s mtime, so edits saved by the
+/// settings window apply live without a restart.
+const CONFIG_POLL: Duration = Duration::from_millis(400);
 
 /// Entrance animation: a keycap fades in over this long when first pressed.
 const FADE_IN: Duration = Duration::from_millis(80);
@@ -129,6 +138,20 @@ struct OverlayApp {
     /// System tray icon and menu. Created on `resumed` (must be on this thread);
     /// `None` if creation failed (the overlay still runs without it).
     tray: Option<Tray>,
+    /// The settings window child process, if one is open. Tracked so the tray's
+    /// "Ajustes…" doesn't spawn a second window while one is already up.
+    settings_child: Option<std::process::Child>,
+    /// Fingerprint of the monitor layout when last resolved, to detect hot-plug
+    /// or resolution changes and re-place the overlay onto a connected monitor.
+    monitor_sig: String,
+    /// Last time the monitor layout was checked (throttles `poll_monitors`).
+    last_monitor_check: Instant,
+    /// Path to `config.toml` and its last-seen mtime, for live-reloading edits
+    /// saved by the settings window. `config_path` is `None` if unresolved.
+    config_path: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
+    /// Last time `config.toml`'s mtime was checked (throttles `poll_config`).
+    last_config_check: Instant,
 }
 
 impl OverlayApp {
@@ -146,6 +169,12 @@ impl OverlayApp {
             drag_start: (0, 0),
             paused,
             tray: None,
+            settings_child: None,
+            monitor_sig: String::new(),
+            last_monitor_check: Instant::now(),
+            config_path: crate::config::Config::path().ok(),
+            config_mtime: None,
+            last_config_check: Instant::now(),
         }
     }
 
@@ -156,14 +185,31 @@ impl OverlayApp {
         let Some(tray) = self.tray.as_ref() else {
             return;
         };
+        // Drain pending events into owned ids first, so we don't hold a borrow of
+        // `self.tray` across the handlers (which mutate `self`).
+        let (quit_id, settings_id, show_keys_id) = (
+            tray.quit_id.clone(),
+            tray.settings_id.clone(),
+            tray.show_keys_id.clone(),
+        );
+        let mut clicked = Vec::new();
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == tray.quit_id {
+            clicked.push(event.id);
+        }
+
+        for id in clicked {
+            if id == quit_id {
                 log::info!("Tray: Salir");
                 event_loop.exit();
-            } else if event.id == tray.show_keys_id {
+            } else if id == settings_id {
+                self.open_settings();
+            } else if id == show_keys_id {
                 // muda already flipped the checkmark, so this is the new state:
                 // checked = showing keys, hence paused = !checked.
-                let showing = tray.show_keys_item.is_checked();
+                let showing = self
+                    .tray
+                    .as_ref()
+                    .is_some_and(|t| t.show_keys_item.is_checked());
                 self.paused.store(!showing, Ordering::Relaxed);
                 log::info!("Tray: Mostrar teclas = {showing}");
                 if !showing {
@@ -172,6 +218,194 @@ impl OverlayApp {
                     self.request_redraw();
                 }
             }
+        }
+    }
+
+    /// Resolve the overlay's position against the currently connected monitors,
+    /// updating `config.x/y`, `monitor_id` and `anchor`:
+    ///   - Grid mode: snap to the chosen 3x3 cell of the target monitor, or the
+    ///     primary if the saved monitor is gone, with the keycaps centered.
+    ///   - Free mode: keep the saved spot, but rescue it onto a connected monitor
+    ///     if it's now off-screen.
+    /// Only mutates in-memory state — moves triggered by a monitor being
+    /// unplugged are not persisted, so the saved preference returns when the
+    /// monitor (and a restart) does.
+    fn resolve_placement(&mut self, mons: &[monitors::Monitor]) {
+        if mons.is_empty() {
+            return;
+        }
+        if (1..=9).contains(&self.config.grid_cell) {
+            let target = mons
+                .iter()
+                .find(|m| m.id == self.config.monitor_id)
+                .or_else(|| mons.iter().find(|m| m.is_primary))
+                .or_else(|| mons.first());
+            if let Some(m) = target {
+                let (x, y) =
+                    monitors::grid_cell_position(m, self.config.grid_cell, CANVAS_W, CANVAS_H);
+                self.config.x = x;
+                self.config.y = y;
+                self.config.monitor_id = m.id.clone();
+                // Anchor the keys toward the cell's corner/edge so they sit in the
+                // chosen region rather than the middle of the (oversized) canvas.
+                self.anchor = grid_cell_anchor(self.config.grid_cell);
+                log::info!(
+                    "Grid cell {} ({:?}) on {}: overlay at ({}, {})",
+                    self.config.grid_cell,
+                    self.anchor,
+                    m.id,
+                    x,
+                    y
+                );
+            }
+        } else {
+            let (nx, ny, id) = monitors::place(
+                mons,
+                self.config.x,
+                self.config.y,
+                CANVAS_W,
+                CANVAS_H,
+                &self.config.monitor_id,
+            );
+            if (nx, ny) != (self.config.x, self.config.y) {
+                log::info!(
+                    "Position ({}, {}) is off-screen; moved to ({}, {}) on {}",
+                    self.config.x,
+                    self.config.y,
+                    nx,
+                    ny,
+                    id
+                );
+            }
+            self.config.x = nx;
+            self.config.y = ny;
+            self.config.monitor_id = id;
+            self.anchor = self.config.anchor;
+        }
+    }
+
+    /// Re-check the monitor layout (throttled) and, if it changed — a monitor
+    /// (un)plugged or a resolution change — re-resolve the overlay's placement so
+    /// it never strands itself on a monitor that's gone. Windows posts
+    /// WM_DISPLAYCHANGE on such changes, which wakes the event loop; the throttle
+    /// keeps the (cheap) enumeration off the per-frame animation path.
+    fn poll_monitors(&mut self) {
+        if self.last_monitor_check.elapsed() < MONITOR_POLL {
+            return;
+        }
+        self.last_monitor_check = Instant::now();
+
+        let Ok(mons) = monitors::enumerate() else {
+            return;
+        };
+        let sig = monitor_signature(&mons);
+        if sig == self.monitor_sig {
+            return;
+        }
+        log::info!("Monitor layout changed; re-resolving overlay placement");
+        self.monitor_sig = sig;
+        self.resolve_placement(&mons);
+        self.request_redraw();
+    }
+
+    /// Check `config.toml`'s mtime (throttled) and, if it changed, reload and
+    /// apply the overlay settings live — so edits from the settings window take
+    /// effect without a restart. Cheap stat per check; the full parse only runs
+    /// when the file actually changed.
+    fn poll_config(&mut self) {
+        if self.last_config_check.elapsed() < CONFIG_POLL {
+            return;
+        }
+        self.last_config_check = Instant::now();
+
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        let mtime = file_mtime(path);
+        if mtime == self.config_mtime {
+            return;
+        }
+        self.config_mtime = mtime;
+
+        match crate::config::Config::load_or_default() {
+            Ok(cfg) => self.apply_config(cfg.overlay),
+            Err(e) => log::warn!("Live config reload failed: {e}"),
+        }
+    }
+
+    /// Adopt a new overlay config at runtime: re-resolve placement, rebuild the
+    /// renderer if the font size changed, and re-apply the click-through style if
+    /// dragging was toggled. (Label mode / filter live in the logic thread and
+    /// still need a restart — that wiring is the next 5c step.)
+    fn apply_config(&mut self, new: OverlayConfig) {
+        log::info!("Applying live config change");
+        let old_font = self.config.font_size;
+        let old_drag = self.config.drag_enabled;
+
+        self.config = new;
+
+        match monitors::enumerate() {
+            Ok(mons) => {
+                self.monitor_sig = monitor_signature(&mons);
+                self.resolve_placement(&mons);
+            }
+            // No monitor info: at least keep the anchor consistent with the mode.
+            Err(_) => {
+                self.anchor = if (1..=9).contains(&self.config.grid_cell) {
+                    grid_cell_anchor(self.config.grid_cell)
+                } else {
+                    self.config.anchor
+                };
+            }
+        }
+
+        if self.config.font_size != old_font {
+            match Renderer::new(CANVAS_W, CANVAS_H, self.config.font_size) {
+                Ok(r) => self.renderer = Some(r),
+                Err(e) => log::error!(
+                    "Failed to rebuild renderer for font size {}: {e}",
+                    self.config.font_size
+                ),
+            }
+        }
+
+        if self.config.drag_enabled != old_drag {
+            if let Some(w) = &self.window {
+                if let Ok(hwnd) = raw_hwnd(w) {
+                    // SAFETY: hwnd belongs to our window; toggling the style is safe.
+                    unsafe { window::apply_overlay_styles(hwnd, !self.config.drag_enabled) };
+                }
+            }
+        }
+
+        self.request_redraw();
+    }
+
+    /// Launch the settings window as a separate process (`keycast --settings`),
+    /// unless one is already open. Keeping it out-of-process avoids a second
+    /// winit/eframe event loop inside the overlay process.
+    fn open_settings(&mut self) {
+        // If a previous window is still alive, don't open another.
+        if let Some(child) = self.settings_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}                       // it exited; fall through to relaunch
+                Ok(None) => {
+                    log::info!("Settings window already open");
+                    return;
+                }
+                Err(e) => log::warn!("Could not poll settings process: {e}"),
+            }
+        }
+
+        match std::env::current_exe() {
+            Ok(exe) => match std::process::Command::new(exe).arg("--settings").spawn() {
+                Ok(child) => {
+                    log::info!("Opened settings window (pid {})", child.id());
+                    self.settings_child = Some(child);
+                }
+                Err(e) => log::error!("Failed to launch settings window: {e}"),
+            },
+            Err(e) => log::error!("Could not resolve current exe path: {e}"),
         }
     }
 
@@ -192,56 +426,8 @@ impl OverlayApp {
                         if m.is_primary { " [primary]" } else { "" }
                     );
                 }
-
-                if (1..=9).contains(&self.config.grid_cell) {
-                    // Grid mode: place on the chosen 3x3 cell of the target
-                    // monitor, with the keycaps centered in that cell.
-                    let target = mons
-                        .iter()
-                        .find(|m| m.id == self.config.monitor_id)
-                        .or_else(|| mons.iter().find(|m| m.is_primary))
-                        .or_else(|| mons.first());
-                    if let Some(m) = target {
-                        let (x, y) =
-                            monitors::grid_cell_position(m, self.config.grid_cell, CANVAS_W, CANVAS_H);
-                        self.config.x = x;
-                        self.config.y = y;
-                        self.config.monitor_id = m.id.clone();
-                        self.anchor = Anchor::Center;
-                        log::info!(
-                            "Grid cell {} on {}: keys centered, overlay at ({}, {})",
-                            self.config.grid_cell,
-                            m.id,
-                            x,
-                            y
-                        );
-                    }
-                } else {
-                    // Free mode: keep the saved position, but rescue it onto a
-                    // connected monitor if it's off-screen.
-                    let (nx, ny, id) = monitors::place(
-                        &mons,
-                        self.config.x,
-                        self.config.y,
-                        CANVAS_W,
-                        CANVAS_H,
-                        &self.config.monitor_id,
-                    );
-                    if (nx, ny) != (self.config.x, self.config.y) {
-                        log::info!(
-                            "Saved position ({}, {}) is off-screen; moved to ({}, {}) on {}",
-                            self.config.x,
-                            self.config.y,
-                            nx,
-                            ny,
-                            id
-                        );
-                    }
-                    self.config.x = nx;
-                    self.config.y = ny;
-                    self.config.monitor_id = id;
-                    self.anchor = self.config.anchor;
-                }
+                self.monitor_sig = monitor_signature(&mons);
+                self.resolve_placement(&mons);
             }
             Err(e) => log::warn!("Monitor enumeration failed: {e}; using saved position as-is"),
         }
@@ -309,6 +495,10 @@ impl OverlayApp {
         self.window = Some(window);
         self.layered = Some(layered);
         self.renderer = Some(renderer);
+
+        // Record the config file's mtime now so live-reload only fires on later
+        // edits, not on this initial state.
+        self.config_mtime = self.config_path.as_deref().and_then(file_mtime);
 
         // Present the initial frame — transparent, or the drag handle if dragging
         // is enabled.
@@ -582,6 +772,12 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         // React to tray menu clicks (Quit / pause toggle).
         self.poll_tray(event_loop);
 
+        // Notice monitors being (un)plugged and re-place the overlay if needed.
+        self.poll_monitors();
+
+        // Pick up settings-window edits to config.toml and apply them live.
+        self.poll_config();
+
         // Drive dragging by polling the mouse (reliable regardless of focus).
         if self.config.drag_enabled {
             self.poll_drag();
@@ -624,6 +820,11 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             if self.config.drag_enabled {
                 next_wake = earliest(next_wake, now + POLL_IDLE);
             }
+            // Wake periodically (even when fully idle) to re-check the monitor
+            // layout and config.toml, so a disconnected monitor or a settings
+            // edit is noticed without further input.
+            next_wake = earliest(next_wake, self.last_monitor_check + MONITOR_POLL);
+            next_wake = earliest(next_wake, self.last_config_check + CONFIG_POLL);
             match next_wake {
                 Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
                 None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -683,6 +884,51 @@ fn keycap_visual(kc: &Keycap, now: Instant, duration: Duration) -> Visual {
 /// Milliseconds elapsed from `earlier` to `now` (0 if `now` precedes it).
 fn ms_since(earlier: Instant, now: Instant) -> f32 {
     now.saturating_duration_since(earlier).as_secs_f32() * 1000.0
+}
+
+/// The content anchor for a 3x3 grid cell (1..=9): cell 1 pins the keys to the
+/// top-left, 5 centers them, 9 to the bottom-right — matching the canvas band
+/// chosen by [`monitors::grid_cell_position`].
+fn grid_cell_anchor(cell: u8) -> Anchor {
+    use Anchor::*;
+    match cell.clamp(1, 9) {
+        1 => TopLeft,
+        2 => TopCenter,
+        3 => TopRight,
+        4 => CenterLeft,
+        5 => Center,
+        6 => CenterRight,
+        7 => BottomLeft,
+        8 => BottomCenter,
+        _ => BottomRight,
+    }
+}
+
+/// Last-modified time of a file, or `None` if it can't be read.
+fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// A stable fingerprint of the monitor layout (ids + geometry + which is
+/// primary), so a change — plug, unplug, resolution, or primary swap — is
+/// detected by a simple string comparison.
+fn monitor_signature(mons: &[monitors::Monitor]) -> String {
+    let mut parts: Vec<String> = mons
+        .iter()
+        .map(|m| {
+            format!(
+                "{}@{},{}:{}x{}{}",
+                m.id,
+                m.x,
+                m.y,
+                m.width,
+                m.height,
+                if m.is_primary { "*" } else { "" }
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join("|")
 }
 
 /// The earlier of an optional instant and a candidate.

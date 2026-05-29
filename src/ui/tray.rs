@@ -29,6 +29,7 @@ pub struct Tray {
     pub show_keys_item: CheckMenuItem,
     /// Cached ids so a `MenuEvent` can be matched back to the item clicked.
     pub show_keys_id: MenuId,
+    pub settings_id: MenuId,
     pub quit_id: MenuId,
 }
 
@@ -38,9 +39,12 @@ impl Tray {
     pub fn build(show_keys: bool) -> Result<Self> {
         let menu = Menu::new();
         let show_keys_item = CheckMenuItem::new("Mostrar teclas", true, show_keys, None);
+        let settings_item = MenuItem::new("Ajustes…", true, None);
         let quit_item = MenuItem::new("Salir", true, None);
         menu.append(&show_keys_item)
             .context("append 'Mostrar teclas' menu item")?;
+        menu.append(&settings_item)
+            .context("append 'Ajustes' menu item")?;
         menu.append(&PredefinedMenuItem::separator())
             .context("append menu separator")?;
         menu.append(&quit_item).context("append 'Salir' menu item")?;
@@ -56,6 +60,7 @@ impl Tray {
         log::info!("Tray icon created");
         Ok(Self {
             show_keys_id: show_keys_item.id().clone(),
+            settings_id: settings_item.id().clone(),
             quit_id: quit_item.id().clone(),
             show_keys_item,
             _icon: tray,

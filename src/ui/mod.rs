@@ -7,4 +7,5 @@
 //!   - 5c: live config reload + global hotkeys; "Editar posición" wiring.
 
 pub mod position_editor;
+pub mod settings;
 pub mod tray;

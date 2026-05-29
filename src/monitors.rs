@@ -117,19 +117,32 @@ pub fn monitor_at(monitors: &[Monitor], x: i32, y: i32) -> Option<&Monitor> {
     monitors.iter().find(|m| m.contains(x, y))
 }
 
-/// Top-left position for a `w`x`h` overlay so its center lands at the center of
-/// `cell` (1..=9) of `monitor`'s 3x3 grid — cell 1 is top-left, 5 is the center,
-/// 9 is bottom-right. With a centered content anchor this puts the keycaps in the
-/// middle of the chosen cell. The overlay may extend past the cell (it's wider
-/// than a third of the screen), but it stays transparent there.
+/// Top-left position for a `w`x`h` overlay placed in `cell` (1..=9) of
+/// `monitor`'s 3x3 grid — cell 1 is top-left, 5 is the center, 9 is
+/// bottom-right.
+///
+/// The canvas is pinned to the cell's row/column *band* of the monitor (left /
+/// center / right horizontally, top / center / bottom vertically), so it always
+/// stays within the monitor even though it's wider than a single cell. The
+/// caller pairs this with the matching content anchor (e.g. cell 1 -> top-left)
+/// so the keycaps sit in the corresponding corner/edge rather than drifting to
+/// the middle. This keeps every cell visible regardless of monitor size.
 pub fn grid_cell_position(monitor: &Monitor, cell: u8, w: u32, h: u32) -> (i32, i32) {
     let idx = (cell.clamp(1, 9) - 1) as i32;
     let (row, col) = (idx / 3, idx % 3);
-    let cell_w = monitor.width as i32 / 3;
-    let cell_h = monitor.height as i32 / 3;
-    let center_x = monitor.x + col * cell_w + cell_w / 2;
-    let center_y = monitor.y + row * cell_h + cell_h / 2;
-    (center_x - w as i32 / 2, center_y - h as i32 / 2)
+    let (w, h) = (w as i32, h as i32);
+    let (mw, mh) = (monitor.width as i32, monitor.height as i32);
+    let x = match col {
+        0 => monitor.x,                    // left band
+        1 => monitor.x + (mw - w) / 2,     // horizontally centered
+        _ => monitor.x + mw - w,           // right band
+    };
+    let y = match row {
+        0 => monitor.y,                    // top band
+        1 => monitor.y + (mh - h) / 2,     // vertically centered
+        _ => monitor.y + mh - h,           // bottom band
+    };
+    (x, y)
 }
 
 #[cfg(test)]
@@ -186,19 +199,38 @@ mod tests {
     }
 
     #[test]
-    fn grid_cell_5_is_monitor_center() {
+    fn grid_cell_5_centers_the_canvas() {
+        // Cell 5 with a centered anchor puts the canvas — and thus the keys — at
+        // the monitor's center.
         let m = mon("P", 0, 0, 1920, 1200, true);
         let pos = grid_cell_position(&m, 5, 960, 160);
         assert_eq!(canvas_center(pos, 960, 160), (960, 600));
     }
 
     #[test]
-    fn grid_corners_center_in_their_cells() {
+    fn grid_corners_pin_the_canvas_within_the_monitor() {
         // Monitor offset to verify virtual-desktop coordinates are respected.
         let m = mon("P", 100, 200, 1920, 1200, true);
-        // cell 1 = top-left third center; cell 9 = bottom-right third center.
-        assert_eq!(canvas_center(grid_cell_position(&m, 1, 960, 160), 960, 160), (100 + 320, 200 + 200));
-        assert_eq!(canvas_center(grid_cell_position(&m, 9, 960, 160), 960, 160), (100 + 1600, 200 + 1000));
+        // cell 1 = top-left: canvas pinned to the monitor's top-left corner.
+        assert_eq!(grid_cell_position(&m, 1, 960, 160), (100, 200));
+        // cell 9 = bottom-right: canvas pinned to the bottom-right corner.
+        assert_eq!(
+            grid_cell_position(&m, 9, 960, 160),
+            (100 + 1920 - 960, 200 + 1200 - 160)
+        );
+        // cell 3 = top-right: pinned right, at the top.
+        assert_eq!(grid_cell_position(&m, 3, 960, 160), (100 + 1920 - 960, 200));
+    }
+
+    #[test]
+    fn grid_canvas_stays_within_a_narrow_monitor() {
+        // Even on a monitor narrower than the canvas, the pinned bands keep the
+        // canvas's left/top edge on the monitor for the corner cells.
+        let m = mon("P", 0, 0, 1280, 720, true);
+        let (x1, y1) = grid_cell_position(&m, 1, 960, 160);
+        assert_eq!((x1, y1), (0, 0));
+        let (x9, _) = grid_cell_position(&m, 9, 960, 160);
+        assert_eq!(x9, 1280 - 960); // right band, still >= 0 here
     }
 }
 

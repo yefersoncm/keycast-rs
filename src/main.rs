@@ -20,6 +20,14 @@ fn main() -> Result<()> {
     )
     .init();
 
+    // Settings window runs as a separate process (launched from the tray), so a
+    // second eframe/winit event loop never shares the overlay process. Detect the
+    // flag before any of the overlay/hook setup and hand off to the UI instead.
+    if std::env::args().skip(1).any(|a| a == "--settings") {
+        log::info!("Launching settings window (--settings)");
+        return ui::settings::run();
+    }
+
     log::info!("KeyCast-rs starting (v{})", env!("CARGO_PKG_VERSION"));
 
     // Load configuration from %APPDATA%\KeyCast\config.toml (or defaults)
