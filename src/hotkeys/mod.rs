@@ -20,6 +20,7 @@ pub struct Registered {
     _manager: GlobalHotKeyManager,
     pub toggle_privacy: Option<u32>,
     pub clear_overlay: Option<u32>,
+    pub edit_position: Option<u32>,
 }
 
 impl Registered {
@@ -31,10 +32,12 @@ impl Registered {
             .context("create global hotkey manager")?;
         let toggle_privacy = register_one(&manager, "toggle_privacy", &cfg.toggle_privacy);
         let clear_overlay = register_one(&manager, "clear_overlay", &cfg.clear_overlay);
+        let edit_position = register_one(&manager, "edit_position", &cfg.edit_position);
         Ok(Self {
             _manager: manager,
             toggle_privacy,
             clear_overlay,
+            edit_position,
         })
     }
 

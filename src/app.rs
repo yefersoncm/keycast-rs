@@ -18,7 +18,7 @@ use crossbeam_channel::{select, unbounded, Receiver};
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
 use crate::config::{Config, LabelMode};
-use crate::events::{HookEvent, Modifiers, RenderCommand};
+use crate::events::{HookEvent, LabelOptions, Modifiers, RenderCommand};
 use crate::filter::Filter;
 
 pub fn run(config: Config) -> Result<()> {
@@ -88,21 +88,17 @@ pub fn run(config: Config) -> Result<()> {
         config.filter.window_title_blocklist.clone(),
         paused.clone(),
     )));
-    let label_mode = config.overlay.label_mode;
-    let show_modifiers_alone = config.overlay.show_modifiers_alone;
+    // Label-composition options shared with the overlay thread so edits from the
+    // settings window apply live (atomics, mirroring `paused`).
+    let label_opts = Arc::new(LabelOptions::new(
+        config.overlay.label_mode,
+        config.overlay.show_modifiers_alone,
+    ));
     let logic_filter = filter.clone();
+    let logic_labels = label_opts.clone();
     let logic_handle = std::thread::Builder::new()
         .name("keycast-logic".into())
-        .spawn(move || {
-            logic_loop(
-                hook_rx,
-                shutdown_rx,
-                logic_filter,
-                proxy,
-                label_mode,
-                show_modifiers_alone,
-            )
-        })?;
+        .spawn(move || logic_loop(hook_rx, shutdown_rx, logic_filter, proxy, logic_labels))?;
     log::info!("Logic thread spawned");
 
     // Run the overlay on the main thread. Blocks until the event loop exits
@@ -114,6 +110,7 @@ pub fn run(config: Config) -> Result<()> {
         config.hotkeys,
         paused.clone(),
         filter,
+        label_opts,
     )?;
 
     // Clean shutdown: stop the hook thread (posts WM_QUIT so it unhooks) and the
@@ -135,8 +132,7 @@ fn logic_loop(
     shutdown_rx: Receiver<()>,
     filter: Arc<RwLock<Filter>>,
     proxy: EventLoopProxy<RenderCommand>,
-    label_mode: LabelMode,
-    show_modifiers_alone: bool,
+    labels: Arc<LabelOptions>,
 ) {
     loop {
         select! {
@@ -154,7 +150,9 @@ fn logic_loop(
                         Ok(g) => g,
                         Err(p) => p.into_inner(), // recover from a poisoned lock
                     };
-                    to_command(event, &f, label_mode, show_modifiers_alone)
+                    // Label options are read per event (cheap relaxed atomic
+                    // loads) so settings-window edits apply without a restart.
+                    to_command(event, &f, labels.label_mode(), labels.show_modifiers_alone())
                 };
                 if let Some(command) = command {
                     if proxy.send_event(command).is_err() {

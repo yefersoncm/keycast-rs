@@ -57,7 +57,7 @@ in password managers and terminals).
   that silence the overlay in any mode, live-reloaded from the settings window
 - ⏳ Privacy "Smart" mode: richer per-app rules (behaves like Hotkeys for now)
 - ⏳ Multiple visual styles (Minimal, Keycap, Pill) with live preview
-- ⏳ "Edit position" mode (drag from settings without finding the handle)
+- ✅ "Edit position" mode: one-shot drag from anywhere (Ctrl+Alt+E or tray) with a live-coordinates plate
 
 ## Architecture
 
@@ -107,9 +107,9 @@ first run. You can edit it by hand or via the settings window (tray icon →
 files and falls back to defaults rather than crashing. Nearly every overlay
 setting — position/grid/monitor, font size, duration, max keys, drag toggle,
 **colors, geometry, animation timings, modifier coalescing, persistent-keys
-mode, and the privacy blocklists (app + window-title)** — applies live without
-a restart. Only `label_mode` still lives in the logic thread and needs a
-restart; the hotkey strings need a restart to re-register.
+mode, the privacy blocklists (app + window-title), and `label_mode` /
+`show_modifiers_alone`** — applies live without a restart. Only the hotkey
+strings need a restart to re-register.
 
 ### Overlay behavior — `[overlay]`
 
@@ -239,15 +239,14 @@ Each hito (milestone) leaves the project in a runnable state.
   drag-to-position via a grab handle, and a 3×3 grid of preset positions per
   monitor. Configurable via `grid_cell`/`drag_enabled` or launch flags
   (`--1`..`--9`, `--free`, `--dragDisabled`).
-- [x] **Hito 5** — Settings UI (egui) + system tray icon. **Substantially
-  done:** tray icon (privacy pause + clean Salir + Ajustes…), a
-  sidebar-layout settings window (separate `--settings` process, autosave
-  to `config.toml`) with live-apply for nearly every setting (colors,
-  geometry, animation, fade timings, modifier coalescing, persistent keys,
-  position/grid/monitor, font size, drag toggle, window-title blocklist).
-  Global hotkeys for pause/resume and clear. Hot-plug aware. *Still
-  pending:* live-apply for `label_mode` (logic-thread refactor) and the
-  "Edit position" mode bound to a hotkey.
+- [x] **Hito 5** — Settings UI (egui) + system tray icon. Tray icon (privacy
+  pause + clean Salir + Ajustes… + Editar posición), a sidebar-layout settings
+  window (separate `--settings` process, autosave to `config.toml`) with
+  live-apply for every setting — colors, geometry, animation, fade timings,
+  modifier coalescing, persistent keys, position/grid/monitor, font size, drag
+  toggle, blocklists, **and now `label_mode` / `show_modifiers_alone`**. Global
+  hotkeys for pause/resume, clear, and **edit-position** (`Ctrl+Alt+E`): a
+  one-shot drag-from-anywhere mode with a live-coordinates plate. Hot-plug aware.
 - [x] **Hito 6** — Privacy: per-app executable blocklist (foreground process →
   `.exe`), an absolute gate active in every mode and live-reloaded. *Future:*
   richer per-app rules under "Smart" mode.

@@ -34,7 +34,7 @@ use winit::window::{Window, WindowId, WindowLevel};
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::config::{Anchor, HotkeysConfig, OverlayConfig};
-use crate::events::{Modifiers, RenderCommand};
+use crate::events::{LabelOptions, Modifiers, RenderCommand};
 use crate::filter::Filter;
 use crate::hotkeys;
 use crate::monitors;
@@ -111,8 +111,9 @@ pub fn run(
     hotkey_config: HotkeysConfig,
     paused: Arc<AtomicBool>,
     filter: Arc<RwLock<Filter>>,
+    label_opts: Arc<LabelOptions>,
 ) -> Result<()> {
-    let mut app = OverlayApp::new(config, hotkey_config, paused, filter);
+    let mut app = OverlayApp::new(config, hotkey_config, paused, filter, label_opts);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -169,6 +170,17 @@ struct OverlayApp {
     /// the new config whenever `apply_config` runs, so privacy edits in the
     /// settings window take effect immediately without a restart.
     filter: Arc<RwLock<Filter>>,
+    /// Shared label options (read by the logic thread). `apply_config` updates
+    /// them so `label_mode` / `show_modifiers_alone` edits apply live, like the
+    /// filter.
+    label_opts: Arc<LabelOptions>,
+    /// One-shot "edit position" mode: while true the overlay draws an
+    /// instructional plate, grabs the mouse anywhere, and the next completed
+    /// drag (or Esc) repositions it and turns the mode back off.
+    edit_mode: bool,
+    /// Monitor layout cached when edit mode starts, so the live plate can name
+    /// the monitor under the overlay without enumerating every frame.
+    edit_monitors: Vec<monitors::Monitor>,
 }
 
 impl OverlayApp {
@@ -177,6 +189,7 @@ impl OverlayApp {
         hotkey_config: HotkeysConfig,
         paused: Arc<AtomicBool>,
         filter: Arc<RwLock<Filter>>,
+        label_opts: Arc<LabelOptions>,
     ) -> Self {
         Self {
             anchor: config.anchor,
@@ -201,6 +214,9 @@ impl OverlayApp {
             hotkey_config,
             hotkeys: None,
             filter,
+            label_opts,
+            edit_mode: false,
+            edit_monitors: Vec::new(),
         }
     }
 
@@ -212,6 +228,7 @@ impl OverlayApp {
         };
         let toggle_id = reg.toggle_privacy;
         let clear_id = reg.clear_overlay;
+        let edit_id = reg.edit_position;
         for id in hotkeys::Registered::drain_pressed() {
             if Some(id) == toggle_id {
                 let now_paused = !self.paused.load(Ordering::Relaxed);
@@ -228,6 +245,9 @@ impl OverlayApp {
                 log::info!("Hotkey: clear overlay");
                 self.keycaps.clear();
                 self.request_redraw();
+            } else if Some(id) == edit_id {
+                log::info!("Hotkey: edit position");
+                self.enter_edit_mode();
             }
         }
     }
@@ -241,10 +261,11 @@ impl OverlayApp {
         };
         // Drain pending events into owned ids first, so we don't hold a borrow of
         // `self.tray` across the handlers (which mutate `self`).
-        let (quit_id, settings_id, show_keys_id) = (
+        let (quit_id, settings_id, show_keys_id, edit_position_id) = (
             tray.quit_id.clone(),
             tray.settings_id.clone(),
             tray.show_keys_id.clone(),
+            tray.edit_position_id.clone(),
         );
         let mut clicked = Vec::new();
         while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -257,6 +278,8 @@ impl OverlayApp {
                 event_loop.exit();
             } else if id == settings_id {
                 self.open_settings();
+            } else if id == edit_position_id {
+                self.enter_edit_mode();
             } else if id == show_keys_id {
                 // muda already flipped the checkmark, so this is the new state:
                 // checked = showing keys, hence paused = !checked.
@@ -404,15 +427,20 @@ impl OverlayApp {
     }
 
     /// Adopt a new overlay config at runtime: re-resolve placement, rebuild the
-    /// renderer if the font size changed, and re-apply the click-through style if
-    /// dragging was toggled. (Label mode still lives in the logic thread and
-    /// needs a restart; the privacy filter is reloaded live via `apply_filter`.)
+    /// renderer if the font size changed, re-apply the click-through style if
+    /// dragging was toggled, and push label options to the shared atomics so the
+    /// logic thread picks them up live. The privacy filter is reloaded separately
+    /// via `apply_filter`.
     fn apply_config(&mut self, new: OverlayConfig) {
         log::info!("Applying live config change");
         let old_font = self.config.font_size;
         let old_drag = self.config.drag_enabled;
 
         self.config = new;
+
+        // Push label options to the logic thread (live; no restart).
+        self.label_opts
+            .set(self.config.label_mode, self.config.show_modifiers_alone);
 
         match monitors::enumerate() {
             Ok(mons) => {
@@ -440,12 +468,8 @@ impl OverlayApp {
         }
 
         if self.config.drag_enabled != old_drag {
-            if let Some(w) = &self.window {
-                if let Ok(hwnd) = raw_hwnd(w) {
-                    // SAFETY: hwnd belongs to our window; toggling the style is safe.
-                    unsafe { window::apply_overlay_styles(hwnd, !self.config.drag_enabled) };
-                }
-            }
+            // Edit mode forces click-through off; don't fight it on a live edit.
+            self.set_click_through(!self.config.drag_enabled && !self.edit_mode);
         }
 
         self.request_redraw();
@@ -701,6 +725,23 @@ impl OverlayApp {
             return;
         };
 
+        // Edit-position mode: draw a single centered instructional plate with
+        // live coordinates instead of the normal keycaps.
+        if self.edit_mode {
+            let text = edit_plate_text(self.config.x, self.config.y, &self.edit_monitors);
+            let style = (&self.config).into();
+            let pixmap = renderer.render(
+                &[DrawItem { text, opacity: 1.0, rise: 0.0, lit: true }],
+                Anchor::Center,
+                false,
+                &style,
+            );
+            // SAFETY: pixmap matches the layered window's dimensions.
+            unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+            self.last_empty = false;
+            return;
+        }
+
         let duration = Duration::from_millis(self.config.duration_ms);
         let timing = FadeTiming {
             fade_in: Duration::from_millis(self.config.fade_in_ms as u64),
@@ -803,8 +844,12 @@ impl OverlayApp {
                 if moved {
                     self.persist_position();
                 }
+                // One-shot edit mode: releasing the button (moved or not) exits.
+                if self.edit_mode {
+                    self.exit_edit_mode();
+                }
             }
-        } else if down && self.cursor_on_handle(cx, cy) {
+        } else if down && self.can_start_drag(cx, cy) {
             self.dragging = true;
             self.drag_offset = (cx - self.config.x, cy - self.config.y);
             self.drag_start = (self.config.x, self.config.y);
@@ -812,6 +857,56 @@ impl OverlayApp {
             // the drag releases, so the handle's anchoring row stays on screen.
             self.drag_freeze_at = Some(Instant::now());
             log::debug!("drag start: cursor ({cx}, {cy})");
+        }
+    }
+
+    /// Whether a drag may start at `(cx, cy)`: in edit mode the whole overlay
+    /// area is grabbable (so the user needn't find the small handle, which isn't
+    /// even drawn when idle); otherwise only the handle is.
+    fn can_start_drag(&self, cx: i32, cy: i32) -> bool {
+        if self.edit_mode {
+            cx >= self.config.x
+                && cx < self.config.x + CANVAS_W as i32
+                && cy >= self.config.y
+                && cy < self.config.y + CANVAS_H as i32
+        } else {
+            self.cursor_on_handle(cx, cy)
+        }
+    }
+
+    /// Enter one-shot edit-position mode: cache the monitor layout for the live
+    /// plate and make the window catch the mouse anywhere.
+    fn enter_edit_mode(&mut self) {
+        if self.edit_mode {
+            return;
+        }
+        self.edit_mode = true;
+        self.keycaps.clear(); // start the plate on a clean canvas
+        self.edit_monitors = monitors::enumerate().unwrap_or_default();
+        self.set_click_through(false);
+        log::info!("Edit position mode: ON");
+        self.request_redraw();
+    }
+
+    /// Leave edit-position mode and restore the normal click-through state.
+    fn exit_edit_mode(&mut self) {
+        if !self.edit_mode {
+            return;
+        }
+        self.edit_mode = false;
+        self.edit_monitors.clear();
+        self.set_click_through(!self.config.drag_enabled);
+        log::info!("Edit position mode: OFF");
+        self.request_redraw();
+    }
+
+    /// Apply (or clear) the click-through extended style on the live window.
+    fn set_click_through(&self, click_through: bool) {
+        if let Some(w) = &self.window {
+            if let Ok(hwnd) = raw_hwnd(w) {
+                // SAFETY: hwnd belongs to our window; toggling the style is safe.
+                unsafe { window::apply_overlay_styles(hwnd, click_through) };
+            }
         }
     }
 
@@ -882,12 +977,17 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
                 timestamp,
                 modifiers,
             } => {
-                self.press(vk_code, text, timestamp, modifiers);
-                self.request_redraw();
+                // While repositioning, swallow keystrokes so only the plate shows.
+                if !self.edit_mode {
+                    self.press(vk_code, text, timestamp, modifiers);
+                    self.request_redraw();
+                }
             }
             RenderCommand::KeyUp { vk_code, timestamp } => {
-                self.release(vk_code, timestamp);
-                self.request_redraw();
+                if !self.edit_mode {
+                    self.release(vk_code, timestamp);
+                    self.request_redraw();
+                }
             }
             RenderCommand::Clear => {
                 self.keycaps.clear();
@@ -921,8 +1021,13 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         self.poll_config();
 
         // Drive dragging by polling the mouse (reliable regardless of focus).
-        if self.config.drag_enabled {
+        // Active when drag is enabled, and always in edit mode (grab anywhere).
+        if self.config.drag_enabled || self.edit_mode {
             self.poll_drag();
+        }
+        // Escape leaves edit mode (when not mid-drag) without repositioning.
+        if self.edit_mode && !self.dragging && unsafe { window::escape_down() } {
+            self.exit_edit_mode();
         }
 
         // A drag or any fading keycap needs ~60fps ticks; otherwise we wake only
@@ -950,7 +1055,8 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         }
 
         // Present the idle frame (handle, or transparent) once when nothing moves.
-        if !animating && self.keycaps.is_empty() && !self.last_empty {
+        // Skipped in edit mode, which manages its own (static) plate redraws.
+        if !animating && self.keycaps.is_empty() && !self.last_empty && !self.edit_mode {
             self.request_redraw();
         }
 
@@ -961,7 +1067,7 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
                 self.request_redraw();
             }
         } else {
-            if self.config.drag_enabled {
+            if self.config.drag_enabled || self.edit_mode {
                 next_wake = earliest(next_wake, now + POLL_IDLE);
             }
             // Wake periodically (even when fully idle) to re-check the monitor
@@ -1075,6 +1181,22 @@ fn grid_cell_anchor(cell: u8) -> Anchor {
     }
 }
 
+/// `\\.\DISPLAY1` -> `DISPLAY1`; anything without a backslash is returned as-is.
+fn short_monitor_name(id: &str) -> String {
+    id.rsplit('\\').next().unwrap_or(id).to_string()
+}
+
+/// Text for the edit-position plate: the overlay's live top-left position plus
+/// the short name of the monitor its center sits on (or an em-dash if unknown).
+fn edit_plate_text(x: i32, y: i32, monitors: &[monitors::Monitor]) -> String {
+    let cx = x + CANVAS_W as i32 / 2;
+    let cy = y + CANVAS_H as i32 / 2;
+    let mon = monitors::monitor_at(monitors, cx, cy)
+        .map(|m| short_monitor_name(&m.id))
+        .unwrap_or_else(|| "\u{2014}".to_string());
+    format!("({x}, {y}) \u{00b7} {mon} \u{2014} arrastra \u{00b7} Esc")
+}
+
 /// Last-modified time of a file, or `None` if it can't be read.
 fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
@@ -1140,6 +1262,7 @@ mod tests {
             HotkeysConfig::default(),
             paused,
             filter,
+            Arc::new(LabelOptions::new(crate::config::LabelMode::Result, false)),
         )
     }
 
@@ -1215,5 +1338,39 @@ mod tests {
         app.press(0x11, "Ctrl".into(), t, ctrl());
         app.press(VK_A + 18, "Ctrl+S".into(), t, ctrl());
         assert_eq!(app.keycaps.len(), 2, "default behavior must keep stacking");
+    }
+
+    fn one_monitor() -> Vec<monitors::Monitor> {
+        vec![monitors::Monitor {
+            id: r"\\.\DISPLAY1".into(),
+            name: "m".into(),
+            x: 0,
+            y: 0,
+            width: 3440,
+            height: 1440,
+            is_primary: true,
+        }]
+    }
+
+    #[test]
+    fn short_monitor_name_strips_device_prefix() {
+        assert_eq!(short_monitor_name(r"\\.\DISPLAY1"), "DISPLAY1");
+        assert_eq!(short_monitor_name("DISPLAY2"), "DISPLAY2");
+    }
+
+    #[test]
+    fn edit_plate_text_names_the_monitor_under_the_overlay() {
+        let text = edit_plate_text(100, 100, &one_monitor());
+        assert!(text.starts_with("(100, 100)"), "got {text:?}");
+        assert!(text.contains("DISPLAY1"), "got {text:?}");
+        assert!(text.ends_with("Esc"), "got {text:?}");
+    }
+
+    #[test]
+    fn edit_plate_text_handles_no_monitor_match() {
+        // Off every monitor: still produces coords + the instruction, no panic.
+        let text = edit_plate_text(10_000, 10_000, &[]);
+        assert!(text.starts_with("(10000, 10000)"), "got {text:?}");
+        assert!(text.ends_with("Esc"), "got {text:?}");
     }
 }

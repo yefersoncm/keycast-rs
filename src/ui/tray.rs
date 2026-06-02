@@ -8,8 +8,8 @@
 //! must be created and used on the thread running the message loop — here, the
 //! overlay's winit thread (the main thread). The overlay polls
 //! [`tray_icon::menu::MenuEvent::receiver`] each turn and reacts via the ids
-//! exposed here. Settings and "Editar posición" entries arrive in later
-//! Hito-5 increments once they have something to do.
+//! exposed here, including "Editar posición", which enters the overlay's
+//! drag-to-reposition mode.
 
 use anyhow::{anyhow, Context, Result};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
@@ -30,6 +30,7 @@ pub struct Tray {
     pub show_keys_item: CheckMenuItem,
     /// Cached ids so a `MenuEvent` can be matched back to the item clicked.
     pub show_keys_id: MenuId,
+    pub edit_position_id: MenuId,
     pub settings_id: MenuId,
     pub quit_id: MenuId,
 }
@@ -40,10 +41,13 @@ impl Tray {
     pub fn build(show_keys: bool) -> Result<Self> {
         let menu = Menu::new();
         let show_keys_item = CheckMenuItem::new("Mostrar teclas", true, show_keys, None);
+        let edit_position_item = MenuItem::new("Editar posición", true, None);
         let settings_item = MenuItem::new("Ajustes…", true, None);
         let quit_item = MenuItem::new("Salir", true, None);
         menu.append(&show_keys_item)
             .context("append 'Mostrar teclas' menu item")?;
+        menu.append(&edit_position_item)
+            .context("append 'Editar posición' menu item")?;
         menu.append(&settings_item)
             .context("append 'Ajustes' menu item")?;
         menu.append(&PredefinedMenuItem::separator())
@@ -61,6 +65,7 @@ impl Tray {
         log::info!("Tray icon created");
         Ok(Self {
             show_keys_id: show_keys_item.id().clone(),
+            edit_position_id: edit_position_item.id().clone(),
             settings_id: settings_item.id().clone(),
             quit_id: quit_item.id().clone(),
             show_keys_item,

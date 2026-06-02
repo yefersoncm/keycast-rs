@@ -362,8 +362,12 @@ impl SettingsApp {
                 ))
                 .weak(),
             );
-            ui.add_enabled(false, egui::Button::new("Editar posición en pantalla"))
-                .on_disabled_hover_text("Llega en Hito 5c");
+            ui.label(
+                egui::RichText::new(
+                    "Para reposicionar: Ctrl+Alt+E o «Editar posición» en la bandeja.",
+                )
+                .weak(),
+            );
         }
     }
 

@@ -29,7 +29,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -92,6 +92,15 @@ pub unsafe fn cursor_pos() -> (i32, i32) {
 /// SAFETY: always safe to call.
 pub unsafe fn left_button_down() -> bool {
     (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
+}
+
+/// Whether the Escape key is currently held, read from the global async key
+/// state — lets us leave edit-position mode without relying on winit key events
+/// (a no-activate background window doesn't receive them reliably).
+///
+/// SAFETY: always safe to call.
+pub unsafe fn escape_down() -> bool {
+    (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0
 }
 
 /// Owns the GDI resources used to blit a premultiplied-alpha bitmap to a layered

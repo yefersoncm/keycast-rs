@@ -5,7 +5,10 @@
 //! - RenderCommand: app logic -> overlay thread
 //! - UiCommand: settings UI -> app logic (e.g. reload config, toggle privacy)
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use crate::config::LabelMode;
 
 /// Raw event emitted by the keyboard hook.
 ///
@@ -99,4 +102,46 @@ pub enum UiCommand {
 
     /// Exit position edit mode and persist the new position.
     ExitPositionEdit,
+}
+
+/// Label-composition options shared between the overlay thread (which reloads
+/// them from `config.toml`) and the logic thread (which reads them on every
+/// keystroke). Backed by atomics so the per-event read path takes no lock —
+/// mirroring how `paused` is shared between the same two threads, so live edits
+/// from the settings window apply without a restart.
+pub struct LabelOptions {
+    /// `true` = [`LabelMode::Combination`], `false` = [`LabelMode::Result`].
+    combination: AtomicBool,
+    /// Whether a lone modifier keypress surfaces as its own keycap.
+    show_modifiers_alone: AtomicBool,
+}
+
+impl LabelOptions {
+    pub fn new(label_mode: LabelMode, show_modifiers_alone: bool) -> Self {
+        Self {
+            combination: AtomicBool::new(matches!(label_mode, LabelMode::Combination)),
+            show_modifiers_alone: AtomicBool::new(show_modifiers_alone),
+        }
+    }
+
+    /// Overwrite both fields. Called by the overlay thread on a live config
+    /// reload; the logic thread sees the change on its next keystroke.
+    pub fn set(&self, label_mode: LabelMode, show_modifiers_alone: bool) {
+        self.combination
+            .store(matches!(label_mode, LabelMode::Combination), Ordering::Relaxed);
+        self.show_modifiers_alone
+            .store(show_modifiers_alone, Ordering::Relaxed);
+    }
+
+    pub fn label_mode(&self) -> LabelMode {
+        if self.combination.load(Ordering::Relaxed) {
+            LabelMode::Combination
+        } else {
+            LabelMode::Result
+        }
+    }
+
+    pub fn show_modifiers_alone(&self) -> bool {
+        self.show_modifiers_alone.load(Ordering::Relaxed)
+    }
 }
