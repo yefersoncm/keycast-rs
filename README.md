@@ -6,17 +6,19 @@ and lack proper privacy filtering for screen recordings.
 
 ## Status
 
-🚧 **Early development.** Hitos 1–4 complete: a system-wide keyboard hook feeds a
-transparent, click-through overlay that shows the keys you press as fading
-keycaps, positionable anywhere across multiple monitors. Hito 5 is in progress:
-a system-tray icon (privacy pause + clean quit) and a settings window
-(`tray → Ajustes…`) that autosaves to `config.toml`, with most edits applied
-**live** to the running overlay — position, grid cell, monitor, font size,
-duration, max keys, drag toggle. The overlay also reacts to monitors being
-unplugged on the fly: if its monitor disappears, it relocates to one still
-connected. Labels are layout-aware (correct symbols, case, and AltGr on non-US
-keyboards) and keys reflect their physical press/release state. See
-[Roadmap](#roadmap).
+🚧 **Early development.** Hitos 1–5 substantially complete. A system-wide
+keyboard hook feeds a transparent, click-through overlay that shows the keys
+you press as fading keycaps, positionable anywhere across multiple monitors.
+The tray icon offers a privacy pause + clean quit + Ajustes…, and the egui
+settings window autosaves to `config.toml` with **live-apply** for nearly
+every setting — colors, geometry, animation, fade durations, modifier
+coalescing, persistent-keys mode, position/grid/monitor, font size, drag
+toggle, and the privacy blocklist. Global hotkeys instantly pause/resume
+(`Ctrl+Alt+P`) and clear the overlay (`Ctrl+Alt+C`). The overlay also
+relocates itself if its monitor gets unplugged. Labels are layout-aware
+(correct symbols, case, and AltGr on non-US keyboards), include media keys
+(Vol±, Mute, Play/Pause, etc.) and keys reflect their physical
+press/release state. See [Roadmap](#roadmap).
 
 ## Why another keystroke visualizer?
 
@@ -44,11 +46,17 @@ in password managers and terminals).
 - ✅ Pixel-exact positioning: drag-to-position + a 3×3 grid of presets per monitor
 - ✅ Multi-monitor with virtual-coordinate handling (off-screen positions recovered)
 - ✅ System tray with quick toggles (pause keystrokes, clean quit, open settings)
-- ✅ Settings window (egui) with autosave + live-apply of overlay settings
+- ✅ Settings window (egui, macOS-style sidebar layout) with autosave + live-apply
 - ✅ Hot-plug aware: relocates if its monitor is disconnected at runtime
-- ⏳ Privacy modes: All / Hotkeys-only / Smart (per-app blocklist)
+- ✅ Customization: colors (theme), keycap geometry (radius/padding/gap),
+  animation timings (fade in/out, rise), modifier coalescing, persistent keys
+- ✅ Global hotkeys: pause/resume + clear overlay (configurable)
+- ✅ Media keys: friendly labels for Vol±, Mute, Play/Pause, Next/Prev,
+  browser navigation, app launchers
+- ✅ Privacy: window-title substring blocklist (live-reload)
+- ⏳ Privacy "Smart" mode: per-app blocklist by foreground executable
 - ⏳ Multiple visual styles (Minimal, Keycap, Pill) with live preview
-- ⏳ Global hotkey to instantly pause/resume
+- ⏳ "Edit position" mode (drag from settings without finding the handle)
 
 ## Architecture
 
@@ -95,12 +103,14 @@ $env:RUST_LOG="debug"; cargo run
 Configuration lives at `%APPDATA%\KeyCast\config.toml` and is auto-created on
 first run. You can edit it by hand or via the settings window (tray icon →
 **Ajustes…**), which autosaves to the same file. KeyCast tolerates malformed
-files and falls back to defaults rather than crashing. Most overlay settings —
-position/grid/monitor, font size, duration, max keys, drag toggle — apply live
-without a restart; label mode and the filter mode live in the logic thread and
-still need a restart (live-apply for those lands in the next Hito-5 step).
+files and falls back to defaults rather than crashing. Nearly every overlay
+setting — position/grid/monitor, font size, duration, max keys, drag toggle,
+**colors, geometry, animation timings, modifier coalescing, persistent-keys
+mode, and the window-title blocklist** — applies live without a restart. The
+`label_mode` and filter-mode enum live in the logic thread and still need a
+restart; the hotkey strings need a restart to re-register.
 
-Key options under `[overlay]`:
+### Overlay behavior — `[overlay]`
 
 | Field | Default | Meaning |
 |-------|---------|---------|
@@ -114,6 +124,52 @@ Key options under `[overlay]`:
 | `max_keys` | `8` | Max keycaps shown at once. Set to `1` to show only the last key/combo. |
 | `grid_cell` | `0` | `1`–`9` snaps the overlay to a 3×3 grid cell of the monitor (keys centered in the cell); `0` = free positioning via `x`/`y`. |
 | `drag_enabled` | `true` | Allow dragging the overlay to a custom spot (a grab handle is shown). Disable to lock it. |
+| `coalesce_modifiers` | `false` | When true, a press into a chord-in-progress replaces the existing keycap instead of stacking (Ctrl → Shift → S shows as one growing chip). |
+| `keep_until_pushed` | `false` | When true, keycaps never fade — they stay until `max_keys` pushes them off. Pair with `max_keys = 1` for a "last key only" demo mode. |
+
+### Geometry & animation — `[overlay]` (cont.)
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `radius` | `10.0` | Keycap corner radius (pixels). |
+| `pad_x`, `pad_y` | `14.0`, `9.0` | Horizontal / vertical padding inside a keycap. |
+| `gap` | `10.0` | Space between adjacent keycaps. |
+| `fade_in_ms` | `80` | Entrance fade-in duration. `0` = appear instantly. |
+| `fade_out_ms` | `350` | Release fade-out duration. `0` = disappear instantly. |
+| `rise_px` | `8.0` | How far a keycap drifts upward during its fade-out. |
+
+### Colors — `[overlay.theme]`
+
+Each entry is a straight (non-premultiplied) RGBA tuple. Defaults match the
+stock KeyCast dark theme; the **Restablecer** button in *Apariencia → Colores*
+reverts to these values.
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `lit_bg` | `[40, 42, 52, 240]` | Background of a held / lit keycap. |
+| `lit_border` | `[96, 165, 250, 235]` | Border of a held / lit keycap. |
+| `resting_bg` | `[24, 24, 27, 230]` | Background of a released (fading) keycap. |
+| `resting_border` | `[82, 82, 90, 160]` | Border of a released (fading) keycap. |
+| `text` | `[238, 238, 242, 255]` | Text color (alpha is multiplied by the keycap's current opacity). |
+
+### Privacy — `[filter]`
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `mode` | `all` | `all` shows every keystroke; `hotkeys` only modifier-combos and non-character keys; `smart` adds per-app filtering (full Smart support lands in Hito 6). |
+| `app_blocklist` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Executable names where the overlay stays silent (Hito 6 wiring pending). |
+| `window_title_blocklist` | `[]` | Case-insensitive substrings; the overlay is silent while the foreground window's title contains any of them. Useful for credential dialogs that aren't tied to a specific .exe. **Live-reloaded** when you edit it in the settings window. |
+
+### Global hotkeys — `[hotkeys]`
+
+Format: `Ctrl/Alt/Shift/Win + <key>` (e.g. `Ctrl+Alt+P`, `Win+F10`). Empty
+string disables the binding. **Requires restart** to re-register.
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `toggle_privacy` | `Ctrl+Alt+P` | Pauses/resumes the overlay. Stays in sync with the tray's *Mostrar teclas* checkbox. |
+| `clear_overlay` | `Ctrl+Alt+C` | Clears any keycaps currently on screen. |
+| `edit_position` | `Ctrl+Alt+E` | Reserved for the upcoming "Edit position" mode. |
 
 ### How keys are labeled
 
@@ -135,6 +191,14 @@ dead keys (e.g. accents).
 - **Special keys** — non-character keys get readable names (`Enter`, `↑`, `F5`,
   `PgUp`). The `Fn` key (which Windows reports as the unassigned code `0xFF`) is
   labeled `Fn` instead of a raw hex code.
+- **Media / volume / browser keys** — `Mute`, `Vol+`/`Vol−`, `Play/Pause`,
+  `Next`/`Prev`, `Web ←`/`Web →`, `Refresh`, `Mail`, `Sleep`, etc. (Brightness
+  and mic-mute on most laptops bypass `WH_KEYBOARD_LL` via HID Consumer-page
+  reports and aren't visible to a standard keyboard hook — they'd need a
+  Raw Input listener.)
+- **Chord coalescing** — with `coalesce_modifiers = true`, building up a chord
+  (Ctrl → Shift → S) replaces the existing keycap instead of stacking new
+  ones, so the audience sees one keycap that grows in place.
 
 ### Positioning
 
@@ -174,14 +238,17 @@ Each hito (milestone) leaves the project in a runnable state.
   drag-to-position via a grab handle, and a 3×3 grid of preset positions per
   monitor. Configurable via `grid_cell`/`drag_enabled` or launch flags
   (`--1`..`--9`, `--free`, `--dragDisabled`).
-- [ ] **Hito 5** — Settings UI (egui) + system tray icon. *In progress:* tray
-  icon (privacy pause + clean Salir + Ajustes…) and an egui settings window
-  (separate `--settings` process, autosave to `config.toml`) are live. The
-  overlay watches the config file and applies most edits without restarting,
-  and now relocates itself if its monitor is unplugged. Pending: live-apply for
-  label mode and filter mode (which live in the logic thread), and global
-  hotkeys to pause/resume and enter position-edit mode.
-- [ ] **Hito 6** — Privacy filters: Hotkeys mode + per-app blocklist
+- [x] **Hito 5** — Settings UI (egui) + system tray icon. **Substantially
+  done:** tray icon (privacy pause + clean Salir + Ajustes…), a
+  sidebar-layout settings window (separate `--settings` process, autosave
+  to `config.toml`) with live-apply for nearly every setting (colors,
+  geometry, animation, fade timings, modifier coalescing, persistent keys,
+  position/grid/monitor, font size, drag toggle, window-title blocklist).
+  Global hotkeys for pause/resume and clear. Hot-plug aware. *Still
+  pending:* live-apply for `label_mode` (logic-thread refactor) and the
+  "Edit position" mode bound to a hotkey.
+- [ ] **Hito 6** — Privacy filters: Smart mode with per-app executable
+  blocklist (the window-title blocklist already landed in 5c-2)
 - [ ] **Hito 7** — Style presets with live preview
 - [ ] **Hito 8** — Polish: auto-start option, portable .exe distribution
 
