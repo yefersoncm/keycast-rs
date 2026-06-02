@@ -23,11 +23,18 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// Launch the settings window. Blocks until the window is closed.
 pub fn run() -> Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("KeyCast — Ajustes")
+        .with_inner_size([720.0, 560.0])
+        .with_min_inner_size([560.0, 460.0]);
+    // Match the tray's KeyCast glyph on the taskbar and title bar so both
+    // surfaces look like the same app. Rendered larger (256px) for the
+    // taskbar; Windows downscales as needed.
+    if let Some((rgba, width, height)) = crate::ui::icon::rgba(256) {
+        viewport = viewport.with_icon(egui::IconData { rgba, width, height });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("KeyCast — Ajustes")
-            .with_inner_size([440.0, 640.0])
-            .with_min_inner_size([380.0, 420.0]),
+        viewport,
         // We persist our own config.toml; don't let eframe stash window state.
         persist_window: false,
         ..Default::default()
@@ -39,6 +46,46 @@ pub fn run() -> Result<()> {
         Box::new(|_cc| Ok(Box::new(SettingsApp::new()))),
     )
     .map_err(|e| anyhow::anyhow!("settings UI error: {e}"))
+}
+
+/// One row in the sidebar; also the routing key for which panel to render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Position,
+    Appearance,
+    Labels,
+    Privacy,
+    Hotkeys,
+}
+
+impl Section {
+    const ALL: &'static [Section] = &[
+        Section::Position,
+        Section::Appearance,
+        Section::Labels,
+        Section::Privacy,
+        Section::Hotkeys,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::Position => "Posición",
+            Section::Appearance => "Apariencia",
+            Section::Labels => "Etiquetas",
+            Section::Privacy => "Privacidad",
+            Section::Hotkeys => "Atajos",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Section::Position => "Dónde aparece el overlay",
+            Section::Appearance => "Colores, geometría y animación",
+            Section::Labels => "Cómo se rotulan las teclas",
+            Section::Privacy => "Cuándo silenciar el overlay",
+            Section::Hotkeys => "Atajos globales del sistema",
+        }
+    }
 }
 
 struct SettingsApp {
@@ -55,6 +102,8 @@ struct SettingsApp {
     last_edit: Instant,
     /// Short status line shown at the bottom (last save time or error).
     status: String,
+    /// Which sidebar entry is currently selected.
+    section: Section,
 }
 
 impl SettingsApp {
@@ -74,97 +123,11 @@ impl SettingsApp {
             dirty: false,
             last_edit: Instant::now(),
             status: "Sin cambios".into(),
+            section: Section::Position,
         }
-    }
-
-    fn position_section(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Posición");
-
-        // Monitor picker. Empty id = automatic (primary).
-        let current = if self.config.overlay.monitor_id.is_empty() {
-            "Automático (primario)".to_string()
-        } else {
-            monitor_label(&self.monitors, &self.config.overlay.monitor_id)
-        };
-        egui::ComboBox::from_label("Monitor")
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut self.config.overlay.monitor_id,
-                    String::new(),
-                    "Automático (primario)",
-                );
-                for m in &self.monitors {
-                    ui.selectable_value(
-                        &mut self.config.overlay.monitor_id,
-                        m.id.clone(),
-                        monitor_text(m),
-                    );
-                }
-            });
-
-        // Placement: free (drag) vs a 3x3 grid cell.
-        let mut grid = self.config.overlay.grid_cell != 0;
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut grid, false, "Libre (arrastrar)");
-            ui.radio_value(&mut grid, true, "Cuadrícula 3×3");
-        });
-        if !grid {
-            self.config.overlay.grid_cell = 0;
-        } else {
-            if self.config.overlay.grid_cell == 0 {
-                self.config.overlay.grid_cell = 5; // default to center
-            }
-            grid_picker(ui, &mut self.config.overlay.grid_cell);
-        }
-
-        ui.add_space(2.0);
-        if self.config.overlay.grid_cell == 0 {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Posición actual: ({}, {})",
-                    self.config.overlay.x, self.config.overlay.y
-                ))
-                .weak(),
-            );
-            // Wiring this to the live overlay needs IPC; arrives in Hito 5c.
-            ui.add_enabled(false, egui::Button::new("Editar posición en pantalla"))
-                .on_disabled_hover_text("Llega en Hito 5c");
-        }
-    }
-
-    fn appearance_section(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Apariencia");
-
-        let current_style = self
-            .styles
-            .iter()
-            .find(|(id, _)| *id == self.config.overlay.style)
-            .map(|(_, name)| *name)
-            .unwrap_or("keycap");
-        egui::ComboBox::from_label("Estilo")
-            .selected_text(current_style)
-            .show_ui(ui, |ui| {
-                for (id, name) in &self.styles {
-                    ui.selectable_value(
-                        &mut self.config.overlay.style,
-                        (*id).to_string(),
-                        *name,
-                    );
-                }
-            });
-        ui.label(egui::RichText::new("El estilo se aplicará en Hito 7").weak());
-
-        ui.add(egui::Slider::new(&mut self.config.overlay.font_size, 12..=96).text("Tamaño (px)"));
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.duration_ms, 300..=5000)
-                .text("Duración (ms)"),
-        );
-        ui.add(egui::Slider::new(&mut self.config.overlay.max_keys, 1..=20).text("Máx. teclas"));
     }
 
     fn labels_section(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Etiquetas");
         ui.horizontal(|ui| {
             ui.label("Modo:");
             ui.radio_value(&mut self.config.overlay.label_mode, LabelMode::Result, "result");
@@ -182,10 +145,13 @@ impl SettingsApp {
             &mut self.config.overlay.count_taps,
             "Contar toques repetidos (×N)",
         );
+        ui.checkbox(
+            &mut self.config.overlay.coalesce_modifiers,
+            "Combinar modificadores en una sola tecla (Ctrl→Shift→S → un keycap)",
+        );
     }
 
     fn privacy_section(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Privacidad");
         egui::ComboBox::from_label("Filtro")
             .selected_text(filter_label(self.config.filter.mode))
             .show_ui(ui, |ui| {
@@ -202,6 +168,32 @@ impl SettingsApp {
                 egui::RichText::new("La lista de apps de Smart llega en Hito 6").weak(),
             );
         }
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Ocultar overlay en ventanas cuyo título contenga:").strong());
+        ui.label(
+            egui::RichText::new("Comparación sin distinción de mayúsculas. Requiere reiniciar.")
+                .weak(),
+        );
+        string_list_editor(ui, &mut self.config.filter.window_title_blocklist, "ej. Password");
+    }
+
+    fn hotkeys_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new(
+                "Formato: Ctrl/Alt/Shift/Win + tecla (ej. \"Ctrl+Alt+P\", \"Win+F10\"). \
+                 Vacío = sin atajo. Cambios requieren reiniciar.",
+            )
+            .weak(),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Pausar / reanudar:");
+            ui.text_edit_singleline(&mut self.config.hotkeys.toggle_privacy);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Borrar overlay:");
+            ui.text_edit_singleline(&mut self.config.hotkeys.clear_overlay);
+        });
     }
 
     /// Detect edits and autosave after the debounce window.
@@ -230,19 +222,15 @@ impl SettingsApp {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.position_section(ui);
-                ui.separator();
-                self.appearance_section(ui);
-                ui.separator();
-                self.labels_section(ui);
-                ui.separator();
-                self.privacy_section(ui);
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(180.0)
+            .show(ctx, |ui| {
+                self.sidebar(ui);
             });
-        });
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).weak());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -251,9 +239,189 @@ impl eframe::App for SettingsApp {
                     );
                 });
             });
+            ui.add_space(2.0);
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Section header
+            ui.add_space(8.0);
+            ui.heading(self.section.label());
+            ui.label(egui::RichText::new(self.section.subtitle()).weak());
+            ui.add_space(12.0);
+
+            // Section body, wrapped in a Frame so it reads as a self-contained
+            // card with breathing room around the controls.
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(16.0))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.section {
+                            Section::Position => self.position_panel(ui),
+                            Section::Appearance => self.appearance_panel(ui),
+                            Section::Labels => self.labels_section(ui),
+                            Section::Privacy => self.privacy_section(ui),
+                            Section::Hotkeys => self.hotkeys_section(ui),
+                        });
+                });
         });
 
         self.autosave(ctx);
+    }
+}
+
+impl SettingsApp {
+    /// Render the left-hand section list. Each row is a full-width selectable
+    /// label so click targets are big and the active row is obvious.
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.heading("KeyCast");
+            ui.label(egui::RichText::new("Ajustes").weak());
+        });
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        for &s in Section::ALL {
+            let selected = self.section == s;
+            let label = egui::RichText::new(format!("  {}", s.label())).size(14.0);
+            let resp = ui.add_sized(
+                [ui.available_width(), 28.0],
+                egui::SelectableLabel::new(selected, label),
+            );
+            if resp.clicked() {
+                self.section = s;
+            }
+        }
+    }
+
+    /// Position panel: identical inputs to `position_section`, just rewrapped
+    /// so the heading/separator come from the panel header instead.
+    fn position_panel(&mut self, ui: &mut egui::Ui) {
+        let current = if self.config.overlay.monitor_id.is_empty() {
+            "Automático (primario)".to_string()
+        } else {
+            monitor_label(&self.monitors, &self.config.overlay.monitor_id)
+        };
+        egui::ComboBox::from_label("Monitor")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.config.overlay.monitor_id,
+                    String::new(),
+                    "Automático (primario)",
+                );
+                for m in &self.monitors {
+                    ui.selectable_value(
+                        &mut self.config.overlay.monitor_id,
+                        m.id.clone(),
+                        monitor_text(m),
+                    );
+                }
+            });
+
+        let mut grid = self.config.overlay.grid_cell != 0;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut grid, false, "Libre (arrastrar)");
+            ui.radio_value(&mut grid, true, "Cuadrícula 3×3");
+        });
+        if !grid {
+            self.config.overlay.grid_cell = 0;
+        } else {
+            if self.config.overlay.grid_cell == 0 {
+                self.config.overlay.grid_cell = 5;
+            }
+            grid_picker(ui, &mut self.config.overlay.grid_cell);
+        }
+
+        ui.add_space(4.0);
+        if self.config.overlay.grid_cell == 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Posición actual: ({}, {})",
+                    self.config.overlay.x, self.config.overlay.y
+                ))
+                .weak(),
+            );
+            ui.add_enabled(false, egui::Button::new("Editar posición en pantalla"))
+                .on_disabled_hover_text("Llega en Hito 5c");
+        }
+    }
+
+    /// Appearance panel: style + sizing + animation + theme — same controls as
+    /// `appearance_section`, grouped under stronger labels for the sidebar layout.
+    fn appearance_panel(&mut self, ui: &mut egui::Ui) {
+        let current_style = self
+            .styles
+            .iter()
+            .find(|(id, _)| *id == self.config.overlay.style)
+            .map(|(_, name)| *name)
+            .unwrap_or("keycap");
+        egui::ComboBox::from_label("Estilo")
+            .selected_text(current_style)
+            .show_ui(ui, |ui| {
+                for (id, name) in &self.styles {
+                    ui.selectable_value(
+                        &mut self.config.overlay.style,
+                        (*id).to_string(),
+                        *name,
+                    );
+                }
+            });
+        ui.label(egui::RichText::new("El estilo se aplicará en Hito 7").weak());
+
+        ui.add(egui::Slider::new(&mut self.config.overlay.font_size, 12..=96).text("Tamaño (px)"));
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.duration_ms, 300..=5000)
+                .text("Duración (ms)"),
+        );
+        ui.add(egui::Slider::new(&mut self.config.overlay.max_keys, 1..=20).text("Máx. teclas"));
+
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Geometría del keycap").strong());
+        ui.add(egui::Slider::new(&mut self.config.overlay.radius, 0.0..=24.0).text("Radio (px)"));
+        ui.add(egui::Slider::new(&mut self.config.overlay.pad_x, 4.0..=32.0).text("Padding X (px)"));
+        ui.add(egui::Slider::new(&mut self.config.overlay.pad_y, 2.0..=24.0).text("Padding Y (px)"));
+        ui.add(egui::Slider::new(&mut self.config.overlay.gap, 0.0..=24.0).text("Separación (px)"));
+
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Animación").strong());
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.fade_in_ms, 0..=600)
+                .text("Fade in (ms, 0 = instantáneo)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.fade_out_ms, 0..=1500)
+                .text("Fade out (ms, 0 = instantáneo)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.rise_px, 0.0..=40.0)
+                .text("Subida al desvanecerse (px)"),
+        );
+        ui.checkbox(
+            &mut self.config.overlay.keep_until_pushed,
+            "Mantener teclas hasta que sean empujadas (sin fade-out)",
+        );
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Colores").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Restablecer")
+                    .on_hover_text("Volver a la paleta KeyCast por defecto")
+                    .clicked()
+                {
+                    self.config.overlay.theme = crate::config::ThemeConfig::default();
+                }
+            });
+        });
+        theme_color(ui, "Fondo activo",     &mut self.config.overlay.theme.lit_bg);
+        theme_color(ui, "Borde activo",     &mut self.config.overlay.theme.lit_border);
+        theme_color(ui, "Fondo en reposo",  &mut self.config.overlay.theme.resting_bg);
+        theme_color(ui, "Borde en reposo",  &mut self.config.overlay.theme.resting_border);
+        theme_color(ui, "Texto",            &mut self.config.overlay.theme.text);
     }
 }
 
@@ -288,6 +456,64 @@ fn filter_label(mode: FilterMode) -> &'static str {
         FilterMode::Hotkeys => "Solo atajos",
         FilterMode::Smart => "Smart",
     }
+}
+
+/// Color picker bound to a `[u8; 4]` straight RGBA tuple in the config. egui
+/// uses its own `Color32` type so we bridge in both directions per frame.
+fn theme_color(ui: &mut egui::Ui, label: &str, rgba: &mut [u8; 4]) {
+    let mut c = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui.color_edit_button_srgba(&mut c).changed() {
+            *rgba = [c.r(), c.g(), c.b(), c.a()];
+        }
+    });
+}
+
+/// A minimal editor for a `Vec<String>`: lists each entry with a remove button,
+/// and a single-line input + "Agregar" at the bottom. Empty entries are not
+/// stored. Self-contained so it can be reused for other blocklists later.
+fn string_list_editor(ui: &mut egui::Ui, list: &mut Vec<String>, hint: &str) {
+    // Persist the draft across frames via egui's per-id state.
+    let draft_id = ui.make_persistent_id(("string_list_draft", hint));
+    let mut draft: String = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<String>(draft_id).unwrap_or_default());
+
+    let mut remove: Option<usize> = None;
+    for (i, item) in list.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(item);
+            // Trash-can icon. egui ships NotoEmoji with its default fonts so
+            // 🗑 renders out of the box. Frame-less + muted so it doesn't
+            // dominate the row.
+            let btn = egui::Button::new(
+                egui::RichText::new("\u{1F5D1}") // 🗑 Wastebasket
+                    .size(15.0)
+                    .color(egui::Color32::from_gray(170)),
+            )
+            .frame(false)
+            .min_size(egui::vec2(24.0, 22.0));
+            if ui.add(btn).on_hover_text("Eliminar").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+    }
+
+    ui.horizontal(|ui| {
+        let resp = ui.add(egui::TextEdit::singleline(&mut draft).hint_text(hint));
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let add_click = ui.button("Agregar").clicked();
+        if (enter || add_click) && !draft.trim().is_empty() {
+            list.push(draft.trim().to_string());
+            draft.clear();
+        }
+    });
+
+    ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
 }
 
 /// A 3×3 grid of buttons mapping to cells 1 (top-left) … 9 (bottom-right).

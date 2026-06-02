@@ -9,6 +9,7 @@ mod config;
 mod events;
 mod filter;
 mod hook;
+mod hotkeys;
 mod monitors;
 mod overlay;
 mod ui;

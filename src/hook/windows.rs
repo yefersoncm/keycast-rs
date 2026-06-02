@@ -299,6 +299,12 @@ fn with_mods(core: &str, mods: Modifiers, altgr: bool) -> String {
 }
 
 /// Fixed display name for a named non-text key, or `None` if it isn't one.
+///
+/// Note on hardware keys we *can't* see here: WH_KEYBOARD_LL only surfaces
+/// virtual-key events. Many laptops route brightness, mic-mute, fan curves,
+/// fingerprint, and similar "hardware feature" keys directly through HID
+/// Consumer-page reports that bypass the keyboard input pipeline entirely.
+/// Those need a separate Raw Input listener (`WM_INPUT`) to be observed.
 fn named_key(vk: u16) -> Option<&'static str> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     Some(match vk {
@@ -319,8 +325,37 @@ fn named_key(vk: u16) -> Option<&'static str> {
         VK_RIGHT => "→",
         VK_CAPITAL => "CapsLock",
         VK_NUMLOCK => "NumLock",
+        VK_SCROLL => "ScrollLock",
         VK_SNAPSHOT => "PrtSc",
+        VK_PAUSE => "Pause",
         VK_APPS => "Menu",
+        VK_SLEEP => "Sleep",
+
+        // Volume / media transport keys (sent by most external keyboards and
+        // many laptops' Fn-row when the OEM maps them to standard VKs).
+        VK_VOLUME_MUTE => "Mute",
+        VK_VOLUME_DOWN => "Vol−",
+        VK_VOLUME_UP => "Vol+",
+        VK_MEDIA_PLAY_PAUSE => "Play/Pause",
+        VK_MEDIA_STOP => "Stop",
+        VK_MEDIA_NEXT_TRACK => "Next",
+        VK_MEDIA_PREV_TRACK => "Prev",
+
+        // Browser navigation keys (rare on modern keyboards but valid VKs).
+        VK_BROWSER_BACK => "Web ←",
+        VK_BROWSER_FORWARD => "Web →",
+        VK_BROWSER_REFRESH => "Refresh",
+        VK_BROWSER_STOP => "Stop",
+        VK_BROWSER_SEARCH => "Search",
+        VK_BROWSER_FAVORITES => "Favs",
+        VK_BROWSER_HOME => "Web Home",
+
+        // App-launch keys (Mail/Calculator on multimedia keyboards).
+        VK_LAUNCH_MAIL => "Mail",
+        VK_LAUNCH_MEDIA_SELECT => "Media",
+        VK_LAUNCH_APP1 => "App1",
+        VK_LAUNCH_APP2 => "App2",
+
         // 0xFF isn't a real assigned VK — Windows uses it as a placeholder. On
         // many laptops the Fn key surfaces here; label it rather than showing a
         // raw hex code. (Injected events can also use 0xFF, a rare false match.)
@@ -482,6 +517,17 @@ mod tests {
         let m = Modifiers::default();
         assert_eq!(vk_to_label(0xFF, 0, m, false), "Fn");
         assert_eq!(combo_label(0xFF, 0, m, false, false), "Fn");
+    }
+
+    #[test]
+    fn media_keys_have_friendly_labels() {
+        let m = Modifiers::default();
+        assert_eq!(vk_to_label(0xAD, 0, m, false), "Mute"); // VK_VOLUME_MUTE
+        assert_eq!(vk_to_label(0xAE, 0, m, false), "Vol−"); // VK_VOLUME_DOWN
+        assert_eq!(vk_to_label(0xAF, 0, m, false), "Vol+"); // VK_VOLUME_UP
+        assert_eq!(vk_to_label(0xB3, 0, m, false), "Play/Pause"); // VK_MEDIA_PLAY_PAUSE
+        assert_eq!(vk_to_label(0xB0, 0, m, false), "Next"); // VK_MEDIA_NEXT_TRACK
+        assert_eq!(vk_to_label(0xB1, 0, m, false), "Prev"); // VK_MEDIA_PREV_TRACK
     }
 
     #[test]

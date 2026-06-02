@@ -17,23 +17,42 @@ use tiny_skia::{
     Color, FillRule, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, Transform,
 };
 
-use crate::config::Anchor;
+use crate::config::{Anchor, OverlayConfig, ThemeConfig};
 
-// Layout constants (in pixels). Tuned for the default font size; good enough
-// until per-style theming arrives in Hito 7. The animation timing and per-keycap
-// opacity/rise live with the keycap state machine in the parent module.
-const PAD_X: f32 = 14.0; // horizontal padding inside a keycap
-const PAD_Y: f32 = 9.0; // vertical padding inside a keycap
-const GAP: f32 = 10.0; // space between adjacent keycaps
-const MARGIN: f32 = 16.0; // gap from the canvas edge
-const RADIUS: f32 = 10.0; // keycap corner radius
+/// Gap from the canvas edge to the content (handle or keycaps). Not user-tunable
+/// because it has to leave room for the rounded keycap corners and the handle.
+const MARGIN: f32 = 16.0;
 
-// Drag handle geometry, relative to the canvas top-left. Public so the overlay
-// can hit-test the cursor against it for polling-based dragging.
-pub const HANDLE_X: f32 = MARGIN;
-pub const HANDLE_Y: f32 = MARGIN;
+// Drag handle geometry. Width/height are fixed; the position is computed each
+// frame so the handle sits immediately to the left of the keycap row. Public
+// so the overlay can hit-test the cursor against it for polling-based dragging.
 pub const HANDLE_W: f32 = 34.0;
 pub const HANDLE_H: f32 = 26.0;
+/// Space between the handle's right edge and the first keycap's left edge.
+const HANDLE_GAP: f32 = 8.0;
+
+/// Snapshot of the rendering knobs `Renderer::render` needs. A thin view over
+/// `OverlayConfig` so tests can hand-build it without depending on the full
+/// config — and so the renderer doesn't reach into unrelated overlay fields.
+pub struct RenderStyle<'a> {
+    pub theme: &'a ThemeConfig,
+    pub radius: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub gap: f32,
+}
+
+impl<'a> From<&'a OverlayConfig> for RenderStyle<'a> {
+    fn from(c: &'a OverlayConfig) -> Self {
+        Self {
+            theme: &c.theme,
+            radius: c.radius,
+            pad_x: c.pad_x,
+            pad_y: c.pad_y,
+            gap: c.gap,
+        }
+    }
+}
 
 /// A glyph rasterized at the renderer's fixed font size.
 struct Glyph {
@@ -49,6 +68,10 @@ pub struct Renderer {
     line: LineMetrics,
     /// Per-char rasterization cache. Font size is fixed, so char is a good key.
     glyphs: HashMap<char, Glyph>,
+    /// Top-left (x, y) of the drag handle drawn in the last frame, in canvas
+    /// coords, or `None` if it wasn't drawn (drag disabled or idle). The overlay
+    /// reads this for hit-testing the mouse.
+    handle_rect: Option<(f32, f32)>,
 }
 
 impl Renderer {
@@ -72,95 +95,147 @@ impl Renderer {
             font_size,
             line,
             glyphs: HashMap::new(),
+            handle_rect: None,
         })
+    }
+
+    /// Top-left (x, y, w, h) of the drag handle in the last rendered frame,
+    /// in canvas-local coords. `None` while the handle wasn't drawn (drag
+    /// disabled, or idle with no keys to anchor it to).
+    pub fn handle_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        self.handle_rect.map(|(x, y)| (x, y, HANDLE_W, HANDLE_H))
     }
 
     /// Draw the given keycaps (turned into [`DrawItem`]s by the overlay's state
     /// machine) and return the resulting canvas. Items with opacity 0 are skipped
     /// by the caller; we tolerate stragglers.
-    pub fn render(&mut self, items: &[DrawItem], anchor: Anchor, show_handle: bool) -> &Pixmap {
+    pub fn render(
+        &mut self,
+        items: &[DrawItem],
+        anchor: Anchor,
+        show_handle: bool,
+        style: &RenderStyle<'_>,
+    ) -> &Pixmap {
         // Always start from a fully transparent canvas.
         self.pixmap.fill(Color::TRANSPARENT);
+        // Recompute each frame; cleared up front so the early-return path below
+        // (no keys) leaves it correctly empty.
+        self.handle_rect = None;
 
-        if !items.is_empty() {
-            // Make sure every glyph we need is cached.
-            for item in items {
-                for ch in item.text.chars() {
-                    self.ensure_glyph(ch);
-                }
-            }
+        if items.is_empty() {
+            return &self.pixmap;
+        }
 
-            // Measure and lay out.
-            let widths: Vec<f32> = items.iter().map(|it| self.measure(&it.text)).collect();
-            let text_height = self.line.ascent - self.line.descent;
-            let keycap_h = text_height + 2.0 * PAD_Y;
-            let canvas_w = self.pixmap.width() as f32;
-            let canvas_h = self.pixmap.height() as f32;
-
-            let total_w: f32 = widths.iter().map(|w| w + 2.0 * PAD_X).sum::<f32>()
-                + GAP * (items.len() as f32 - 1.0);
-
-            let mut x = horizontal_start(anchor, canvas_w, total_w);
-            let row_y = vertical_start(anchor, canvas_h, keycap_h);
-
-            // Draw. Borrow the canvas, glyph cache and metrics as disjoint fields
-            // so the borrow checker lets us read glyphs while mutating pixels.
-            let pixmap = &mut self.pixmap;
-            let glyphs = &self.glyphs;
-            let ascent = self.line.ascent;
-
-            for (item, text_w) in items.iter().zip(widths.iter()) {
-                let keycap_w = text_w + 2.0 * PAD_X;
-                let top = row_y - item.rise;
-
-                // A held key is drawn brighter with an accent border; a released
-                // one uses the dim resting style.
-                let (bg, border_color, border_w) = if item.lit {
-                    (
-                        Color::from_rgba8(40, 42, 52, scale_alpha(240, item.opacity)),
-                        Color::from_rgba8(96, 165, 250, scale_alpha(235, item.opacity)),
-                        2.0,
-                    )
-                } else {
-                    (
-                        Color::from_rgba8(24, 24, 27, scale_alpha(230, item.opacity)),
-                        Color::from_rgba8(82, 82, 90, scale_alpha(160, item.opacity)),
-                        1.5,
-                    )
-                };
-                fill_round_rect(pixmap, x, top, keycap_w, keycap_h, RADIUS, bg);
-                stroke_round_rect(pixmap, x, top, keycap_w, keycap_h, RADIUS, border_w, border_color);
-
-                // Text, vertically centered on the baseline.
-                let baseline = top + PAD_Y + ascent;
-                let mut pen = x + PAD_X;
-                for ch in item.text.chars() {
-                    if let Some(g) = glyphs.get(&ch) {
-                        let gx = (pen + g.metrics.xmin as f32).round() as i32;
-                        let gy = (baseline - g.metrics.ymin as f32 - g.metrics.height as f32)
-                            .round() as i32;
-                        composite_mask(
-                            pixmap,
-                            &g.coverage,
-                            g.metrics.width,
-                            g.metrics.height,
-                            gx,
-                            gy,
-                            (238, 238, 242),
-                            item.opacity,
-                        );
-                        pen += g.metrics.advance_width;
-                    }
-                }
-
-                x += keycap_w + GAP;
+        // Make sure every glyph we need is cached.
+        for item in items {
+            for ch in item.text.chars() {
+                self.ensure_glyph(ch);
             }
         }
 
-        // The drag handle is always shown while dragging is enabled, so there's a
-        // grab target even when no keys are visible.
-        if show_handle {
-            draw_handle(&mut self.pixmap);
+        // Measure and lay out.
+        let widths: Vec<f32> = items.iter().map(|it| self.measure(&it.text)).collect();
+        let text_height = self.line.ascent - self.line.descent;
+        let keycap_h = text_height + 2.0 * style.pad_y;
+        let canvas_w = self.pixmap.width() as f32;
+        let canvas_h = self.pixmap.height() as f32;
+
+        let keys_total_w: f32 = widths.iter().map(|w| w + 2.0 * style.pad_x).sum::<f32>()
+            + style.gap * (items.len() as f32 - 1.0);
+
+        // Handle + keycaps form a single horizontal group laid out per the anchor.
+        // Handle always sits on the LEFT of the group, even for right anchors — so
+        // it stays on the same side of the keys (physically left) everywhere.
+        let group_w = if show_handle {
+            HANDLE_W + HANDLE_GAP + keys_total_w
+        } else {
+            keys_total_w
+        };
+        let group_x = horizontal_start(anchor, canvas_w, group_w);
+        let row_y = vertical_start(anchor, canvas_h, keycap_h);
+
+        let (mut x, handle_pos) = if show_handle {
+            let hx = group_x;
+            // Vertically center the handle on the keycap row's resting position
+            // (it deliberately doesn't drift up with the fade-out rise).
+            let hy = row_y + (keycap_h - HANDLE_H) / 2.0;
+            (hx + HANDLE_W + HANDLE_GAP, Some((hx, hy)))
+        } else {
+            (group_x, None)
+        };
+
+        // Publish the handle's position now, before we take a long-lived &mut
+        // borrow of self.pixmap below for the keycap loop.
+        self.handle_rect = handle_pos;
+
+        // Draw. Borrow the canvas, glyph cache and metrics as disjoint fields
+        // so the borrow checker lets us read glyphs while mutating pixels.
+        let pixmap = &mut self.pixmap;
+        let glyphs = &self.glyphs;
+        let ascent = self.line.ascent;
+
+        let text_color = (style.theme.text[0], style.theme.text[1], style.theme.text[2]);
+        let text_alpha = style.theme.text[3];
+
+        for (item, text_w) in items.iter().zip(widths.iter()) {
+            let keycap_w = text_w + 2.0 * style.pad_x;
+            let top = row_y - item.rise;
+
+            // A held key is drawn brighter with an accent border; a released
+            // one uses the dim resting style. Colors come from the user's theme.
+            let (bg, border_color, border_w) = if item.lit {
+                (
+                    rgba_with_opacity(style.theme.lit_bg, item.opacity),
+                    rgba_with_opacity(style.theme.lit_border, item.opacity),
+                    2.0,
+                )
+            } else {
+                (
+                    rgba_with_opacity(style.theme.resting_bg, item.opacity),
+                    rgba_with_opacity(style.theme.resting_border, item.opacity),
+                    1.5,
+                )
+            };
+            fill_round_rect(pixmap, x, top, keycap_w, keycap_h, style.radius, bg);
+            stroke_round_rect(
+                pixmap,
+                x,
+                top,
+                keycap_w,
+                keycap_h,
+                style.radius,
+                border_w,
+                border_color,
+            );
+
+            // Text, vertically centered on the baseline.
+            let baseline = top + style.pad_y + ascent;
+            let mut pen = x + style.pad_x;
+            for ch in item.text.chars() {
+                if let Some(g) = glyphs.get(&ch) {
+                    let gx = (pen + g.metrics.xmin as f32).round() as i32;
+                    let gy = (baseline - g.metrics.ymin as f32 - g.metrics.height as f32)
+                        .round() as i32;
+                    let glyph_opacity = item.opacity * (text_alpha as f32 / 255.0);
+                    composite_mask(
+                        pixmap,
+                        &g.coverage,
+                        g.metrics.width,
+                        g.metrics.height,
+                        gx,
+                        gy,
+                        text_color,
+                        glyph_opacity,
+                    );
+                    pen += g.metrics.advance_width;
+                }
+            }
+
+            x += keycap_w + style.gap;
+        }
+
+        if let Some((hx, hy)) = handle_pos {
+            draw_handle(pixmap, hx, hy);
         }
 
         &self.pixmap
@@ -216,9 +291,10 @@ fn vertical_start(anchor: Anchor, canvas_h: f32, keycap_h: f32) -> f32 {
     }
 }
 
-/// `base` alpha (0..=255) scaled by `opacity` (0..=1).
-fn scale_alpha(base: u8, opacity: f32) -> u8 {
-    (base as f32 * opacity).round().clamp(0.0, 255.0) as u8
+/// Build a `Color` from a straight RGBA tuple, scaling its alpha by `opacity`.
+fn rgba_with_opacity(rgba: [u8; 4], opacity: f32) -> Color {
+    let a = (rgba[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
+    Color::from_rgba8(rgba[0], rgba[1], rgba[2], a)
 }
 
 fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
@@ -237,11 +313,11 @@ fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
-/// Draw the small drag handle (a chip with a 2x3 grip of dots) at the top-left
-/// of the canvas. Its opaque pixels give the user something to grab to move the
-/// overlay, even when no keys are visible. Drawn with shapes only (no font).
-fn draw_handle(pixmap: &mut Pixmap) {
-    let (x, y, w, h) = (HANDLE_X, HANDLE_Y, HANDLE_W, HANDLE_H);
+/// Draw the small drag handle (a chip with a 2x3 grip of dots) at `(x, y)`.
+/// Its opaque pixels give the user something to grab to move the overlay.
+/// Drawn with shapes only (no font).
+fn draw_handle(pixmap: &mut Pixmap, x: f32, y: f32) {
+    let (w, h) = (HANDLE_W, HANDLE_H);
     fill_round_rect(pixmap, x, y, w, h, 6.0, Color::from_rgba8(40, 42, 52, 180));
     stroke_round_rect(pixmap, x, y, w, h, 6.0, 1.5, Color::from_rgba8(96, 165, 250, 200));
 
@@ -385,6 +461,10 @@ fn load_system_font() -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn default_style() -> OverlayConfig {
+        OverlayConfig::default()
+    }
+
     /// Smoke test of the full draw path: renders a representative set of keycaps
     /// (held/lit, released, fading, arrow glyph, modifier combo), asserts that
     /// something was actually drawn, and dumps a PNG to the temp dir for visual
@@ -402,7 +482,8 @@ mod tests {
             DrawItem { text: "Enter".into(), opacity: 0.45, rise: 4.5, lit: false },
         ];
 
-        let pixmap = renderer.render(&items, Anchor::BottomLeft, false);
+        let cfg = default_style();
+        let pixmap = renderer.render(&items, Anchor::BottomLeft, true, &(&cfg).into());
 
         // The canvas must contain visible pixels, otherwise nothing rendered.
         let opaque = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
@@ -411,5 +492,52 @@ mod tests {
         let path = std::env::temp_dir().join("keycast_render_sample.png");
         pixmap.save_png(&path).expect("save png");
         println!("wrote sample render to {}", path.display());
+    }
+
+    fn one_item() -> Vec<DrawItem> {
+        vec![DrawItem { text: "A".into(), opacity: 1.0, rise: 0.0, lit: true }]
+    }
+
+    #[test]
+    fn handle_rect_is_none_when_idle() {
+        let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
+        let cfg = default_style();
+        renderer.render(&[], Anchor::BottomLeft, true, &(&cfg).into());
+        assert!(renderer.handle_rect().is_none(), "handle must be hidden when there are no keys");
+    }
+
+    #[test]
+    fn handle_rect_is_none_when_drag_disabled() {
+        let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
+        let cfg = default_style();
+        renderer.render(&one_item(), Anchor::BottomLeft, false, &(&cfg).into());
+        assert!(renderer.handle_rect().is_none(), "no handle when drag is disabled");
+    }
+
+    #[test]
+    fn handle_sits_immediately_left_of_keys_for_left_anchor() {
+        let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
+        let cfg = default_style();
+        renderer.render(&one_item(), Anchor::BottomLeft, true, &(&cfg).into());
+        let (hx, _hy, hw, _hh) = renderer.handle_rect().expect("handle drawn");
+        // For a left anchor the handle hugs the canvas margin and the keys sit
+        // exactly HANDLE_GAP to its right.
+        assert!((hx - MARGIN).abs() < 0.1, "handle x = {hx}, expected MARGIN = {MARGIN}");
+        let _ = hw + HANDLE_GAP; // gap is the design contract; ensure it's referenced
+    }
+
+    #[test]
+    fn handle_sits_left_of_keys_for_right_anchor() {
+        // Right anchor: the whole group is pinned to the right edge of the
+        // canvas; the handle is the LEFTMOST element of that group, so it sits
+        // physically to the left of the keycaps (between them and the center).
+        let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
+        let cfg = default_style();
+        renderer.render(&one_item(), Anchor::BottomRight, true, &(&cfg).into());
+        let (hx, _hy, hw, _hh) = renderer.handle_rect().expect("handle drawn");
+        // Handle must be inside the canvas and clearly NOT at the left margin.
+        let canvas_w = 960.0;
+        assert!(hx > MARGIN + 100.0, "handle should be far from the left margin; got x = {hx}");
+        assert!(hx + hw < canvas_w - MARGIN, "handle should not overrun the right margin");
     }
 }

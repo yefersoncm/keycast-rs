@@ -11,14 +11,14 @@
 //! so the proxy plays the role of the README's "RenderCommand channel".
 
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use crossbeam_channel::{select, unbounded, Receiver};
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
 use crate::config::{Config, LabelMode};
-use crate::events::{HookEvent, RenderCommand};
+use crate::events::{HookEvent, Modifiers, RenderCommand};
 use crate::filter::Filter;
 
 pub fn run(config: Config) -> Result<()> {
@@ -67,6 +67,7 @@ pub fn run(config: Config) -> Result<()> {
                     vk_code,
                     text: label.to_string(),
                     timestamp: Instant::now(),
+                    modifiers: Modifiers::default(),
                 });
                 std::thread::sleep(Duration::from_millis(450));
                 let _ = test_proxy.send_event(RenderCommand::KeyUp {
@@ -79,21 +80,24 @@ pub fn run(config: Config) -> Result<()> {
     }
 
     // Spawn the logic thread: applies privacy filters and turns raw key events
-    // into display labels, then forwards them to the overlay.
-    let filter = Filter::new(
+    // into display labels, then forwards them to the overlay. The filter is
+    // shared with the overlay thread so settings edits can be applied live.
+    let filter = Arc::new(RwLock::new(Filter::new(
         config.filter.mode,
         config.filter.app_blocklist.clone(),
+        config.filter.window_title_blocklist.clone(),
         paused.clone(),
-    );
+    )));
     let label_mode = config.overlay.label_mode;
     let show_modifiers_alone = config.overlay.show_modifiers_alone;
+    let logic_filter = filter.clone();
     let logic_handle = std::thread::Builder::new()
         .name("keycast-logic".into())
         .spawn(move || {
             logic_loop(
                 hook_rx,
                 shutdown_rx,
-                filter,
+                logic_filter,
                 proxy,
                 label_mode,
                 show_modifiers_alone,
@@ -104,7 +108,13 @@ pub fn run(config: Config) -> Result<()> {
     // Run the overlay on the main thread. Blocks until the event loop exits
     // (tray Quit or the window closing).
     log::info!("Starting overlay event loop");
-    crate::overlay::run(event_loop, config.overlay, paused.clone())?;
+    crate::overlay::run(
+        event_loop,
+        config.overlay,
+        config.hotkeys,
+        paused.clone(),
+        filter,
+    )?;
 
     // Clean shutdown: stop the hook thread (posts WM_QUIT so it unhooks) and the
     // logic thread (via the shutdown channel), then join both.
@@ -123,7 +133,7 @@ pub fn run(config: Config) -> Result<()> {
 fn logic_loop(
     hook_rx: Receiver<HookEvent>,
     shutdown_rx: Receiver<()>,
-    filter: Filter,
+    filter: Arc<RwLock<Filter>>,
     proxy: EventLoopProxy<RenderCommand>,
     label_mode: LabelMode,
     show_modifiers_alone: bool,
@@ -136,9 +146,17 @@ fn logic_loop(
                     Ok(e) => e,
                     Err(_) => break, // hook channel closed
                 };
-                if let Some(command) =
-                    to_command(event, &filter, label_mode, show_modifiers_alone)
-                {
+                let command = {
+                    // Hold the read lock only for the filter decision, not the
+                    // proxy send below — keeps the write side (live reload)
+                    // from blocking on a stalled overlay channel.
+                    let f = match filter.read() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(), // recover from a poisoned lock
+                    };
+                    to_command(event, &f, label_mode, show_modifiers_alone)
+                };
+                if let Some(command) = command {
                     if proxy.send_event(command).is_err() {
                         break; // overlay event loop is gone
                     }
@@ -179,6 +197,7 @@ fn to_command(
             vk_code: event.vk_code,
             text,
             timestamp: event.timestamp,
+            modifiers: event.modifiers,
         })
     } else {
         Some(RenderCommand::KeyUp {

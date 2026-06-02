@@ -11,10 +11,11 @@
 //! exposed here. Settings and "Editar posición" entries arrive in later
 //! Hito-5 increments once they have something to do.
 
-use anyhow::{Context, Result};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
+use anyhow::{anyhow, Context, Result};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::ui::icon;
 
 /// Side length of the generated tray icon, in pixels.
 const ICON_SIZE: u32 = 32;
@@ -68,57 +69,8 @@ impl Tray {
     }
 }
 
-/// Render a small two-tone keycap as the tray icon, on-brand with the overlay:
-/// a dark rounded body with a blue accent face.
+/// Build the tray's `Icon` from the shared KeyCast glyph.
 fn make_icon() -> Result<Icon> {
-    let mut pm = Pixmap::new(ICON_SIZE, ICON_SIZE).context("allocate icon pixmap")?;
-    pm.fill(Color::TRANSPARENT);
-
-    let s = ICON_SIZE as f32;
-    // Outer keycap body (the overlay's resting keycap color).
-    fill_round_rect(&mut pm, 3.0, 3.0, s - 6.0, s - 6.0, 7.0, rgb(40, 42, 52));
-    // Inner accent face (KeyCast blue), inset a touch more at the bottom so it
-    // reads as a slightly raised key top.
-    fill_round_rect(&mut pm, 7.0, 7.0, s - 14.0, s - 17.0, 4.0, rgb(96, 165, 250));
-
-    // tray-icon expects straight (non-premultiplied) RGBA; tiny-skia stores
-    // premultiplied, so demultiply each pixel before handing it over.
-    let rgba: Vec<u8> = pm
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
-
-    Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).context("convert pixmap to tray icon")
-}
-
-/// Opaque color from 8-bit RGB components.
-fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::from_rgba8(r, g, b, 255)
-}
-
-/// Fill an antialiased rounded rectangle into `pm`. A trimmed copy of the
-/// overlay renderer's helper, kept local so the tray has no dependency on it.
-fn fill_round_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    }
+    let (rgba, w, h) = icon::rgba(ICON_SIZE).ok_or_else(|| anyhow!("render icon pixmap"))?;
+    Icon::from_rgba(rgba, w, h).context("convert pixmap to tray icon")
 }

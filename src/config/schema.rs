@@ -56,6 +56,41 @@ pub struct OverlayConfig {
     /// Whether the overlay can be dragged to a custom position. Disable (e.g. via
     /// the `--dragDisabled` launch flag) to lock it and avoid accidental moves.
     pub drag_enabled: bool,
+
+    /// Colors used by the renderer for keycaps and text.
+    pub theme: ThemeConfig,
+
+    /// Keycap corner radius in pixels.
+    pub radius: f32,
+
+    /// Horizontal padding inside a keycap, in pixels.
+    pub pad_x: f32,
+
+    /// Vertical padding inside a keycap, in pixels.
+    pub pad_y: f32,
+
+    /// Space between adjacent keycaps, in pixels.
+    pub gap: f32,
+
+    /// Entrance fade-in duration in milliseconds (0 = appear instantly).
+    pub fade_in_ms: u32,
+
+    /// Release fade-out duration in milliseconds (0 = disappear instantly).
+    pub fade_out_ms: u32,
+
+    /// How far a keycap drifts upward over its fade-out, in pixels (0 = no rise).
+    pub rise_px: f32,
+
+    /// When true, pressing a modifier or text key while another modifier/chord
+    /// keycap is still held replaces the existing keycap instead of stacking a
+    /// new one. Useful for chord-heavy demos so "Ctrl+Shift+S" appears as one
+    /// keycap growing in place rather than three stacked.
+    pub coalesce_modifiers: bool,
+
+    /// When true, keycaps never fade out — they stay visible until pushed off
+    /// the right edge by newer presses (limited by `max_keys`). Pair with
+    /// `max_keys = 1` for a "last key only" demo mode.
+    pub keep_until_pushed: bool,
 }
 
 impl Default for OverlayConfig {
@@ -74,6 +109,45 @@ impl Default for OverlayConfig {
             max_keys: 8,
             grid_cell: 0,
             drag_enabled: true,
+            theme: ThemeConfig::default(),
+            radius: 10.0,
+            pad_x: 14.0,
+            pad_y: 9.0,
+            gap: 10.0,
+            fade_in_ms: 80,
+            fade_out_ms: 350,
+            rise_px: 8.0,
+            coalesce_modifiers: false,
+            keep_until_pushed: false,
+        }
+    }
+}
+
+/// Color palette used by the renderer. Each entry is a straight (non-premultiplied)
+/// RGBA tuple. Defaults match KeyCast's stock dark theme.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ThemeConfig {
+    /// Background of a held / lit keycap.
+    pub lit_bg: [u8; 4],
+    /// Border of a held / lit keycap.
+    pub lit_border: [u8; 4],
+    /// Background of a released (fading) keycap.
+    pub resting_bg: [u8; 4],
+    /// Border of a released (fading) keycap.
+    pub resting_border: [u8; 4],
+    /// Text color (RGBA; alpha is multiplied by the keycap's current opacity).
+    pub text: [u8; 4],
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            lit_bg: [40, 42, 52, 240],
+            lit_border: [96, 165, 250, 235],
+            resting_bg: [24, 24, 27, 230],
+            resting_border: [82, 82, 90, 160],
+            text: [238, 238, 242, 255],
         }
     }
 }
@@ -115,6 +189,12 @@ pub struct FilterConfig {
     /// where the overlay should be completely silent regardless of mode.
     /// Resolved against GetForegroundWindow at event time.
     pub app_blocklist: Vec<String>,
+
+    /// Case-insensitive substrings matched against the foreground window's
+    /// title. Any match silences the overlay while that window is in front —
+    /// e.g. add "Sign in" or "Password" to hide typing in modal credential
+    /// dialogs regardless of which app owns them.
+    pub window_title_blocklist: Vec<String>,
 }
 
 impl Default for FilterConfig {
@@ -128,6 +208,7 @@ impl Default for FilterConfig {
                 "KeePass.exe".into(),
                 "KeePassXC.exe".into(),
             ],
+            window_title_blocklist: Vec::new(),
         }
     }
 }
@@ -137,11 +218,16 @@ impl Default for FilterConfig {
 #[serde(default)]
 pub struct HotkeysConfig {
     /// Shortcut to toggle privacy mode (clear overlay + suppress new events).
-    /// Format: "Ctrl+Alt+P", "Win+F10", etc.
+    /// Format: "Ctrl+Alt+P", "Win+F10", etc. Empty string disables the binding.
     pub toggle_privacy: String,
 
     /// Shortcut to enter position-edit mode.
     pub edit_position: String,
+
+    /// Shortcut that clears every keycap currently on screen, without changing
+    /// the pause state. Useful to wipe a stuck "Ctrl held" indicator. Empty
+    /// string disables the binding.
+    pub clear_overlay: String,
 }
 
 impl Default for HotkeysConfig {
@@ -149,6 +235,7 @@ impl Default for HotkeysConfig {
         Self {
             toggle_privacy: "Ctrl+Alt+P".into(),
             edit_position: "Ctrl+Alt+E".into(),
+            clear_overlay: "Ctrl+Alt+C".into(),
         }
     }
 }

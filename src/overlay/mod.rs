@@ -18,7 +18,7 @@ pub mod window;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Result};
@@ -33,8 +33,10 @@ use winit::window::{Window, WindowId, WindowLevel};
 
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::config::{Anchor, OverlayConfig};
-use crate::events::RenderCommand;
+use crate::config::{Anchor, HotkeysConfig, OverlayConfig};
+use crate::events::{Modifiers, RenderCommand};
+use crate::filter::Filter;
+use crate::hotkeys;
 use crate::monitors;
 use crate::ui::tray::Tray;
 
@@ -65,14 +67,8 @@ const MONITOR_POLL: Duration = Duration::from_millis(1500);
 /// settings window apply live without a restart.
 const CONFIG_POLL: Duration = Duration::from_millis(400);
 
-/// Entrance animation: a keycap fades in over this long when first pressed.
-const FADE_IN: Duration = Duration::from_millis(80);
-
-/// Release animation: a released keycap fades out over this long.
-const FADE_OUT: Duration = Duration::from_millis(350);
-
-/// How far a keycap drifts upward over its fade-out, in pixels.
-const RISE_PX: f32 = 8.0;
+// Entrance fade-in, release fade-out, and the upward drift during fade-out are
+// all configurable now — see OverlayConfig::fade_in_ms / fade_out_ms / rise_px.
 
 /// Safety net: if a key-up is somehow missed (e.g. focus stolen by the secure
 /// desktop), auto-release a key held longer than this so it can't stick forever.
@@ -98,6 +94,10 @@ pub struct Keycap {
     pub state: KeyState,
     /// Number of rapid taps coalesced into this keycap (shown as "×N" when > 1).
     pub repeats: u32,
+    /// Whether any modifier was held when this keycap was first pressed. Used
+    /// by the `coalesce_modifiers` option to detect chord-in-progress keycaps
+    /// that should be replaced rather than stacked.
+    pub had_modifiers: bool,
 }
 
 /// Create the overlay and run the winit event loop. Blocks until the loop exits.
@@ -108,9 +108,11 @@ pub struct Keycap {
 pub fn run(
     event_loop: EventLoop<RenderCommand>,
     config: OverlayConfig,
+    hotkey_config: HotkeysConfig,
     paused: Arc<AtomicBool>,
+    filter: Arc<RwLock<Filter>>,
 ) -> Result<()> {
-    let mut app = OverlayApp::new(config, paused);
+    let mut app = OverlayApp::new(config, hotkey_config, paused, filter);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -133,6 +135,12 @@ struct OverlayApp {
     drag_offset: (i32, i32),
     /// Overlay position when the drag started, to detect whether it actually moved.
     drag_start: (i32, i32),
+    /// Instant captured when the drag started. While `Some`, the fade-out math
+    /// reads this as `now` so the row (and therefore the handle anchored to it)
+    /// can't disappear mid-drag. Cleared on release; we then shift every
+    /// keycap's timestamps forward by the drag's duration so the fade picks up
+    /// where it visually paused instead of jumping to fully expired.
+    drag_freeze_at: Option<Instant>,
     /// Shared privacy switch; the tray toggles it and the logic thread reads it.
     paused: Arc<AtomicBool>,
     /// System tray icon and menu. Created on `resumed` (must be on this thread);
@@ -152,10 +160,24 @@ struct OverlayApp {
     config_mtime: Option<SystemTime>,
     /// Last time `config.toml`'s mtime was checked (throttles `poll_config`).
     last_config_check: Instant,
+    /// Configured global shortcuts (parsed strings). Registered on `resumed`.
+    hotkey_config: HotkeysConfig,
+    /// Live hotkey manager + the ids the overlay reacts to. Kept alive so the
+    /// OS registration sticks around for the app's lifetime.
+    hotkeys: Option<hotkeys::Registered>,
+    /// Shared filter (read by the logic thread). The overlay rebuilds it from
+    /// the new config whenever `apply_config` runs, so privacy edits in the
+    /// settings window take effect immediately without a restart.
+    filter: Arc<RwLock<Filter>>,
 }
 
 impl OverlayApp {
-    fn new(config: OverlayConfig, paused: Arc<AtomicBool>) -> Self {
+    fn new(
+        config: OverlayConfig,
+        hotkey_config: HotkeysConfig,
+        paused: Arc<AtomicBool>,
+        filter: Arc<RwLock<Filter>>,
+    ) -> Self {
         Self {
             anchor: config.anchor,
             config,
@@ -167,6 +189,7 @@ impl OverlayApp {
             dragging: false,
             drag_offset: (0, 0),
             drag_start: (0, 0),
+            drag_freeze_at: None,
             paused,
             tray: None,
             settings_child: None,
@@ -175,6 +198,37 @@ impl OverlayApp {
             config_path: crate::config::Config::path().ok(),
             config_mtime: None,
             last_config_check: Instant::now(),
+            hotkey_config,
+            hotkeys: None,
+            filter,
+        }
+    }
+
+    /// Drain pressed global-hotkey events and act on them. Mirrors `poll_tray`:
+    /// the hotkey events sit on a static channel, we just check it each turn.
+    fn poll_hotkeys(&mut self) {
+        let Some(reg) = self.hotkeys.as_ref() else {
+            return;
+        };
+        let toggle_id = reg.toggle_privacy;
+        let clear_id = reg.clear_overlay;
+        for id in hotkeys::Registered::drain_pressed() {
+            if Some(id) == toggle_id {
+                let now_paused = !self.paused.load(Ordering::Relaxed);
+                self.paused.store(now_paused, Ordering::Relaxed);
+                log::info!("Hotkey: privacy {}", if now_paused { "ON" } else { "OFF" });
+                if let Some(tray) = &self.tray {
+                    tray.show_keys_item.set_checked(!now_paused);
+                }
+                if now_paused {
+                    self.keycaps.clear();
+                }
+                self.request_redraw();
+            } else if Some(id) == clear_id {
+                log::info!("Hotkey: clear overlay");
+                self.keycaps.clear();
+                self.request_redraw();
+            }
         }
     }
 
@@ -328,8 +382,24 @@ impl OverlayApp {
         self.config_mtime = mtime;
 
         match crate::config::Config::load_or_default() {
-            Ok(cfg) => self.apply_config(cfg.overlay),
+            Ok(cfg) => {
+                self.apply_filter(&cfg.filter);
+                self.apply_config(cfg.overlay);
+            }
             Err(e) => log::warn!("Live config reload failed: {e}"),
+        }
+    }
+
+    /// Rebuild the shared filter from the new config (mode + blocklists) so
+    /// the logic thread immediately starts applying the updated privacy rules.
+    fn apply_filter(&self, new: &crate::config::FilterConfig) {
+        match self.filter.write() {
+            Ok(mut f) => f.rebuild(
+                new.mode,
+                new.app_blocklist.clone(),
+                new.window_title_blocklist.clone(),
+            ),
+            Err(e) => log::warn!("Filter lock poisoned, skipping live reload: {e}"),
         }
     }
 
@@ -508,7 +578,10 @@ impl OverlayApp {
     /// Handle a key press. Auto-repeat (a key already held generates repeated
     /// key-downs) is ignored. When `count_taps` is on, a quick re-tap of a
     /// just-released key bumps its counter instead of stacking a new keycap.
-    fn press(&mut self, vk: u32, text: String, born: Instant) {
+    /// When `coalesce_modifiers` is on and the previous keycap is a still-held
+    /// chord-in-progress, the new press replaces it in place so a chord like
+    /// Ctrl→Shift→S shows as one growing keycap instead of three stacked.
+    fn press(&mut self, vk: u32, text: String, born: Instant, mods: Modifiers) {
         // Already held? It's auto-repeat — ignore.
         if self
             .keycaps
@@ -530,9 +603,27 @@ impl OverlayApp {
                             k.state = KeyState::Held;
                             k.born = born;
                             k.text = text; // refresh in case case/modifiers changed
+                            k.had_modifiers = mods.any();
                             return;
                         }
                     }
+                }
+            }
+        }
+
+        // Modifier coalescing: if a chord is being built up (last keycap is
+        // still held and was pressed with modifiers, or this press itself is
+        // happening with modifiers held), absorb this press into that keycap
+        // so the chord grows in place instead of stacking new keycaps.
+        if self.config.coalesce_modifiers {
+            if let Some(k) = self.keycaps.back_mut() {
+                if matches!(k.state, KeyState::Held) && (k.had_modifiers || mods.any()) {
+                    k.vk = vk;
+                    k.text = text;
+                    k.born = born;
+                    k.repeats = 1;
+                    k.had_modifiers = mods.any();
+                    return;
                 }
             }
         }
@@ -543,6 +634,7 @@ impl OverlayApp {
             born,
             state: KeyState::Held,
             repeats: 1,
+            had_modifiers: mods.any(),
         });
         let max = self.config.max_keys.max(1);
         while self.keycaps.len() > max {
@@ -564,6 +656,8 @@ impl OverlayApp {
     }
 
     /// Auto-release stuck held keys, then drop keycaps whose fade-out is complete.
+    /// When `keep_until_pushed` is on, released keycaps are never dropped here —
+    /// they stay until `max_keys` shoves them off the left side.
     fn prune(&mut self, now: Instant) {
         for kc in self.keycaps.iter_mut() {
             if matches!(kc.state, KeyState::Held)
@@ -572,10 +666,14 @@ impl OverlayApp {
                 kc.state = KeyState::Released { at: now };
             }
         }
+        if self.config.keep_until_pushed {
+            return;
+        }
         let duration = Duration::from_millis(self.config.duration_ms);
+        let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
         self.keycaps
             .retain(|kc| match release_effective(kc, duration) {
-                Some(release) => now < release + FADE_OUT,
+                Some(release) => now < release + fade_out,
                 None => true, // still held
             });
     }
@@ -586,9 +684,16 @@ impl OverlayApp {
         }
     }
 
+    /// `Instant::now()` normally, or the frozen instant captured at drag-start
+    /// while a drag is in progress. Used everywhere fade-out math reads "now",
+    /// so the row of keycaps doesn't expire while the user is moving it.
+    fn effective_now(&self) -> Instant {
+        self.drag_freeze_at.unwrap_or_else(Instant::now)
+    }
+
     /// Render the current frame and present it.
     fn redraw(&mut self) {
-        let now = Instant::now();
+        let now = self.effective_now();
         self.prune(now);
 
         let (Some(renderer), Some(layered)) = (self.renderer.as_mut(), self.layered.as_ref())
@@ -597,11 +702,17 @@ impl OverlayApp {
         };
 
         let duration = Duration::from_millis(self.config.duration_ms);
+        let timing = FadeTiming {
+            fade_in: Duration::from_millis(self.config.fade_in_ms as u64),
+            fade_out: Duration::from_millis(self.config.fade_out_ms as u64),
+            rise_px: self.config.rise_px,
+            keep_until_pushed: self.config.keep_until_pushed,
+        };
         let items: Vec<DrawItem> = self
             .keycaps
             .iter()
             .map(|kc| {
-                let v = keycap_visual(kc, now, duration);
+                let v = keycap_visual(kc, now, duration, &timing);
                 let text = if kc.repeats > 1 {
                     format!("{}  \u{00d7}{}", kc.text, kc.repeats)
                 } else {
@@ -617,7 +728,8 @@ impl OverlayApp {
             .filter(|d| d.opacity > 0.0)
             .collect();
 
-        let pixmap = renderer.render(&items, self.anchor, self.config.drag_enabled);
+        let style = (&self.config).into();
+        let pixmap = renderer.render(&items, self.anchor, self.config.drag_enabled, &style);
         // SAFETY: pixmap matches the layered window's dimensions.
         unsafe { layered.present(pixmap, self.config.x, self.config.y) };
         // Once the idle frame (handle, or transparent) is presented it persists,
@@ -673,6 +785,18 @@ impl OverlayApp {
                 self.config.y = cy - self.drag_offset.1;
                 self.request_redraw();
             } else {
+                // Drag ended. Unfreeze and advance every keycap's clock by the
+                // drag's duration so the fade-out continues from where it was
+                // visually paused instead of jumping to fully-expired.
+                if let Some(freeze) = self.drag_freeze_at.take() {
+                    let delta = Instant::now().saturating_duration_since(freeze);
+                    for kc in self.keycaps.iter_mut() {
+                        kc.born = kc.born.checked_add(delta).unwrap_or(kc.born);
+                        if let KeyState::Released { at } = &mut kc.state {
+                            *at = at.checked_add(delta).unwrap_or(*at);
+                        }
+                    }
+                }
                 self.dragging = false;
                 let moved = (self.config.x, self.config.y) != self.drag_start;
                 log::debug!("drag end: moved={moved}");
@@ -684,19 +808,27 @@ impl OverlayApp {
             self.dragging = true;
             self.drag_offset = (cx - self.config.x, cy - self.config.y);
             self.drag_start = (self.config.x, self.config.y);
+            // Freeze the fade-out timeline; effective_now() returns this until
+            // the drag releases, so the handle's anchoring row stays on screen.
+            self.drag_freeze_at = Some(Instant::now());
             log::debug!("drag start: cursor ({cx}, {cy})");
         }
     }
 
     /// Whether `(cx, cy)` (virtual-desktop coords) falls on the drag handle.
+    /// The handle is only visible while at least one keycap is on screen, so
+    /// this returns `false` when the overlay is idle.
     fn cursor_on_handle(&self, cx: i32, cy: i32) -> bool {
+        let Some((hx, hy, hw, hh)) = self.renderer.as_ref().and_then(|r| r.handle_rect()) else {
+            return false;
+        };
         let pad = 4;
-        let hx = self.config.x + renderer::HANDLE_X as i32;
-        let hy = self.config.y + renderer::HANDLE_Y as i32;
-        cx >= hx - pad
-            && cx <= hx + renderer::HANDLE_W as i32 + pad
-            && cy >= hy - pad
-            && cy <= hy + renderer::HANDLE_H as i32 + pad
+        let abs_hx = self.config.x + hx as i32;
+        let abs_hy = self.config.y + hy as i32;
+        cx >= abs_hx - pad
+            && cx <= abs_hx + hw as i32 + pad
+            && cy >= abs_hy - pad
+            && cy <= abs_hy + hh as i32 + pad
     }
 }
 
@@ -716,6 +848,12 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             match Tray::build(showing) {
                 Ok(t) => self.tray = Some(t),
                 Err(e) => log::error!("Tray icon unavailable: {e:?}"),
+            }
+        }
+        if self.hotkeys.is_none() {
+            match hotkeys::Registered::build(&self.hotkey_config) {
+                Ok(r) => self.hotkeys = Some(r),
+                Err(e) => log::warn!("Global hotkeys disabled: {e:?}"),
             }
         }
     }
@@ -742,8 +880,9 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
                 vk_code,
                 text,
                 timestamp,
+                modifiers,
             } => {
-                self.press(vk_code, text, timestamp);
+                self.press(vk_code, text, timestamp, modifiers);
                 self.request_redraw();
             }
             RenderCommand::KeyUp { vk_code, timestamp } => {
@@ -766,11 +905,14 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
+        let now = self.effective_now();
         self.prune(now);
 
         // React to tray menu clicks (Quit / pause toggle).
         self.poll_tray(event_loop);
+
+        // React to global hotkeys (pause toggle / clear overlay).
+        self.poll_hotkeys();
 
         // Notice monitors being (un)plugged and re-place the overlay if needed.
         self.poll_monitors();
@@ -787,17 +929,19 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         // at the next state transition (dwell→fade / held safety timeout), plus a
         // slow poll while drag is enabled so a click can start a drag.
         let duration = Duration::from_millis(self.config.duration_ms);
+        let fade_in = Duration::from_millis(self.config.fade_in_ms as u64);
+        let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
         let mut animating = self.dragging;
         let mut next_wake: Option<Instant> = None;
         for kc in &self.keycaps {
-            if now < kc.born + FADE_IN {
+            if now < kc.born + fade_in {
                 animating = true; // entrance fade-in
             }
             match release_effective(kc, duration) {
                 Some(release) => {
                     if now < release {
                         next_wake = earliest(next_wake, release); // dwell -> fade
-                    } else if now < release + FADE_OUT {
+                    } else if !self.config.keep_until_pushed && now < release + fade_out {
                         animating = true; // fading out
                     }
                 }
@@ -841,6 +985,17 @@ struct Visual {
     lit: bool,
 }
 
+/// Animation timing pulled from `OverlayConfig` once per frame and threaded
+/// into `keycap_visual` so it stays a pure function.
+struct FadeTiming {
+    fade_in: Duration,
+    fade_out: Duration,
+    rise_px: f32,
+    /// When true, released keycaps don't fade — they hold full opacity until
+    /// the `max_keys` cap shoves them off the left.
+    keep_until_pushed: bool,
+}
+
 /// When a released keycap should *start* fading: not before it has been visible
 /// for the configured minimum dwell (`duration`), so quick taps stay readable
 /// while long holds linger until release. `None` while the key is still held.
@@ -851,9 +1006,18 @@ fn release_effective(kc: &Keycap, duration: Duration) -> Option<Instant> {
     }
 }
 
+/// Linear progress (0..=1) of an elapsed window — saturates to 1.0 if the
+/// window length is zero so a `fade_*_ms = 0` config means "instant".
+fn linear_progress(start: Instant, now: Instant, window: Duration) -> f32 {
+    if window.is_zero() {
+        return 1.0;
+    }
+    (ms_since(start, now) / window.as_millis() as f32).clamp(0.0, 1.0)
+}
+
 /// Compute a keycap's opacity, upward drift, and lit (held) state for `now`.
-fn keycap_visual(kc: &Keycap, now: Instant, duration: Duration) -> Visual {
-    let fade_in = (ms_since(kc.born, now) / FADE_IN.as_millis() as f32).clamp(0.0, 1.0);
+fn keycap_visual(kc: &Keycap, now: Instant, duration: Duration, t: &FadeTiming) -> Visual {
+    let fade_in = linear_progress(kc.born, now, t.fade_in);
     match release_effective(kc, duration) {
         None => Visual {
             opacity: fade_in,
@@ -868,12 +1032,19 @@ fn keycap_visual(kc: &Keycap, now: Instant, duration: Duration) -> Visual {
                     rise: 0.0,
                     lit: false,
                 }
+            } else if t.keep_until_pushed {
+                // Persistent mode: never fade out. Stays solid until max_keys
+                // pushes it off the row.
+                Visual {
+                    opacity: fade_in,
+                    rise: 0.0,
+                    lit: false,
+                }
             } else {
-                let fade_out =
-                    (1.0 - ms_since(release, now) / FADE_OUT.as_millis() as f32).clamp(0.0, 1.0);
+                let fade_out = 1.0 - linear_progress(release, now, t.fade_out);
                 Visual {
                     opacity: fade_in.min(fade_out),
-                    rise: (1.0 - fade_out) * RISE_PX,
+                    rise: (1.0 - fade_out) * t.rise_px,
                     lit: false,
                 }
             }
@@ -957,16 +1128,36 @@ mod tests {
 
     // Default config has count_taps = true and max_keys = 8.
     fn app() -> OverlayApp {
-        OverlayApp::new(OverlayConfig::default(), Arc::new(AtomicBool::new(false)))
+        let paused = Arc::new(AtomicBool::new(false));
+        let filter = Arc::new(RwLock::new(Filter::new(
+            crate::filter::FilterMode::All,
+            Vec::new(),
+            Vec::new(),
+            paused.clone(),
+        )));
+        OverlayApp::new(
+            OverlayConfig::default(),
+            HotkeysConfig::default(),
+            paused,
+            filter,
+        )
+    }
+
+    fn no_mods() -> Modifiers {
+        Modifiers::default()
+    }
+
+    fn ctrl() -> Modifiers {
+        Modifiers { ctrl: true, ..Default::default() }
     }
 
     #[test]
     fn consecutive_taps_coalesce_into_counter() {
         let mut app = app();
         let t = Instant::now();
-        app.press(VK_A, "a".into(), t);
+        app.press(VK_A, "a".into(), t, no_mods());
         app.release(VK_A, t);
-        app.press(VK_A, "a".into(), t); // same key again, within the tap window
+        app.press(VK_A, "a".into(), t, no_mods()); // same key again, within the tap window
 
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().repeats, 2);
@@ -976,11 +1167,11 @@ mod tests {
     fn a_different_key_resets_the_counter() {
         let mut app = app();
         let t = Instant::now();
-        app.press(VK_A, "a".into(), t);
+        app.press(VK_A, "a".into(), t, no_mods());
         app.release(VK_A, t);
-        app.press(VK_B, "b".into(), t); // another key in between
+        app.press(VK_B, "b".into(), t, no_mods()); // another key in between
         app.release(VK_B, t);
-        app.press(VK_A, "a".into(), t); // back to A must NOT continue A's count
+        app.press(VK_A, "a".into(), t, no_mods()); // back to A must NOT continue A's count
 
         let last = app.keycaps.back().unwrap();
         assert_eq!(last.vk, VK_A);
@@ -994,10 +1185,35 @@ mod tests {
     fn autorepeat_while_held_does_not_stack() {
         let mut app = app();
         let t = Instant::now();
-        app.press(VK_A, "a".into(), t);
-        app.press(VK_A, "a".into(), t); // OS auto-repeat while still held
+        app.press(VK_A, "a".into(), t, no_mods());
+        app.press(VK_A, "a".into(), t, no_mods()); // OS auto-repeat while still held
 
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().repeats, 1);
+    }
+
+    #[test]
+    fn coalesce_modifiers_replaces_chord_in_progress() {
+        let mut app = app();
+        app.config.coalesce_modifiers = true;
+        let t = Instant::now();
+        // Press Ctrl (shows as a held keycap because Modifiers state at the
+        // time of the press contains ctrl).
+        app.press(0x11, "Ctrl".into(), t, ctrl());
+        // Now press 'S' while Ctrl is still held. With coalesce on, the Ctrl
+        // keycap should be replaced by "Ctrl+S" instead of a new keycap added.
+        app.press(VK_A + 18, "Ctrl+S".into(), t, ctrl()); // 0x41 + 18 = 'S'
+        assert_eq!(app.keycaps.len(), 1);
+        assert_eq!(app.keycaps.back().unwrap().text, "Ctrl+S");
+    }
+
+    #[test]
+    fn coalesce_modifiers_off_keeps_stacking() {
+        let mut app = app();
+        app.config.coalesce_modifiers = false;
+        let t = Instant::now();
+        app.press(0x11, "Ctrl".into(), t, ctrl());
+        app.press(VK_A + 18, "Ctrl+S".into(), t, ctrl());
+        assert_eq!(app.keycaps.len(), 2, "default behavior must keep stacking");
     }
 }

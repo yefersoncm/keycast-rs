@@ -59,10 +59,13 @@ pub enum RenderCommand {
     /// A key was pressed. The overlay shows it in a "held" state until the
     /// matching `KeyUp` arrives. `vk_code` identifies the physical key so the
     /// release can be matched even if the modifier state changed in between.
+    /// `modifiers` carries the state at press time so the overlay can decide
+    /// whether to coalesce this press with a chord-in-progress.
     KeyDown {
         vk_code: u32,
         text: String,
         timestamp: Instant,
+        modifiers: Modifiers,
     },
 
     /// A key was released. The overlay transitions the matching held key to its
