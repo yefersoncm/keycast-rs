@@ -10,7 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+};
 
 use crate::events::HookEvent;
 
@@ -26,7 +32,9 @@ pub enum FilterMode {
     /// Plain text typing is hidden — passwords stay private.
     Hotkeys,
 
-    /// Hotkeys mode + foreground-app blocklist + (future) per-app rules.
+    /// Currently behaves like [`FilterMode::Hotkeys`]; reserved for future
+    /// per-app rules. The app/title blocklists are absolute privacy gates
+    /// applied in *every* mode, so they are no longer tied to this mode.
     Smart,
 }
 
@@ -39,6 +47,9 @@ impl Default for FilterMode {
 /// Filter that decides whether an event should reach the overlay.
 pub struct Filter {
     mode: FilterMode,
+    /// Lowercased executable names (e.g. "1password.exe") that silence the
+    /// overlay while their process owns the foreground window, regardless of
+    /// `mode`. The trailing ".exe" is optional.
     app_blocklist: Vec<String>,
     /// Lowercased copies of `FilterConfig::window_title_blocklist`, prepared
     /// once so the per-event substring check stays a single pass.
@@ -57,7 +68,7 @@ impl Filter {
     ) -> Self {
         Self {
             mode,
-            app_blocklist,
+            app_blocklist: lowercase_filter(app_blocklist),
             window_title_blocklist: lowercase_filter(window_title_blocklist),
             paused,
         }
@@ -73,7 +84,7 @@ impl Filter {
         window_title_blocklist: Vec<String>,
     ) {
         self.mode = mode;
-        self.app_blocklist = app_blocklist;
+        self.app_blocklist = lowercase_filter(app_blocklist);
         self.window_title_blocklist = lowercase_filter(window_title_blocklist);
     }
 
@@ -83,26 +94,34 @@ impl Filter {
             return false;
         }
 
-        // Window-title blocklist: if any configured substring appears in the
-        // foreground window's title (case-insensitive), drop the event.
-        if !self.window_title_blocklist.is_empty() {
-            if let Some(title) = foreground_window_title() {
-                let lc = title.to_lowercase();
-                if self.window_title_blocklist.iter().any(|s| lc.contains(s)) {
-                    return false;
+        // Absolute privacy gates, applied in *every* mode: if the foreground
+        // window matches the title blocklist (substring) or the app blocklist
+        // (executable name), the overlay stays silent. We resolve the
+        // foreground HWND once and reuse it for both checks.
+        if !self.window_title_blocklist.is_empty() || !self.app_blocklist.is_empty() {
+            let hwnd = foreground_window();
+            if !hwnd.is_null() {
+                if !self.window_title_blocklist.is_empty() {
+                    if let Some(title) = window_title(hwnd) {
+                        let lc = title.to_lowercase();
+                        if self.window_title_blocklist.iter().any(|s| lc.contains(s)) {
+                            return false;
+                        }
+                    }
+                }
+                if !self.app_blocklist.is_empty() {
+                    if let Some(exe) = window_process_exe(hwnd) {
+                        if app_matches(&self.app_blocklist, &exe.to_lowercase()) {
+                            return false;
+                        }
+                    }
                 }
             }
         }
 
-        // TODO Hito 6: implement app-blocklist check using GetForegroundWindow
-        // For now app_blocklist is unused; once Smart mode lands we resolve
-        // GetForegroundWindow -> module file name -> compare against blocklist.
-        let _ = &self.app_blocklist;
-
         match self.mode {
             FilterMode::All => true,
-            FilterMode::Hotkeys => is_hotkey_worthy(event),
-            FilterMode::Smart => is_hotkey_worthy(event), // app check added in Hito 6
+            FilterMode::Hotkeys | FilterMode::Smart => is_hotkey_worthy(event),
         }
     }
 }
@@ -117,17 +136,19 @@ fn lowercase_filter(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Title text of the current foreground window, or `None` if there isn't one
-/// (e.g. desktop focus). Truncates to 512 UTF-16 code units which is far more
-/// than any sane window title.
-fn foreground_window_title() -> Option<String> {
-    // SAFETY: both calls are always safe; GetWindowTextW accepts any HWND and
-    // returns 0 for invalid handles, leaving the buffer untouched.
+/// Handle of the current foreground window, or null when there isn't one
+/// (e.g. focus is on the desktop).
+fn foreground_window() -> HWND {
+    // SAFETY: always safe; returns null when there is no foreground window.
+    unsafe { GetForegroundWindow() }
+}
+
+/// Title text of `hwnd`, or `None` if it has no title. Truncates to 512 UTF-16
+/// code units, far more than any sane window title.
+fn window_title(hwnd: HWND) -> Option<String> {
+    // SAFETY: GetWindowTextW accepts any HWND and returns 0 for invalid handles,
+    // leaving the buffer untouched.
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
         let mut buf = [0u16; 512];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if n <= 0 {
@@ -135,6 +156,50 @@ fn foreground_window_title() -> Option<String> {
         }
         Some(String::from_utf16_lossy(&buf[..n as usize]))
     }
+}
+
+/// Executable file name of the process that owns `hwnd` (e.g. "1Password.exe"),
+/// or `None` if it can't be resolved. Uses the limited-information query right
+/// so it works against most processes from a non-elevated overlay.
+fn window_process_exe(hwnd: HWND) -> Option<String> {
+    // SAFETY: every call is null/return-checked, and the process handle is
+    // always closed before we return.
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        // QueryFullProcessImageNameW yields a full path; keep just the file name.
+        Some(file_name(&String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+/// The file-name component of a Windows path (text after the last `\` or `/`).
+fn file_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+/// True if `exe_lc` (a lowercased executable file name) matches any entry in
+/// `blocklist_lc` (already lowercased). The trailing ".exe" is optional on
+/// either side, so "1Password" and "1Password.exe" both match the process.
+fn app_matches(blocklist_lc: &[String], exe_lc: &str) -> bool {
+    fn base(s: &str) -> &str {
+        s.strip_suffix(".exe").unwrap_or(s)
+    }
+    let target = base(exe_lc);
+    blocklist_lc.iter().any(|entry| base(entry) == target)
 }
 
 /// Returns true if the event represents either a modifier-combo or a
@@ -161,4 +226,38 @@ fn is_hotkey_worthy(event: &HookEvent) -> bool {
     ];
 
     special_keys.iter().any(|&k| k as u32 == event.vk_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_name_keeps_only_the_executable() {
+        assert_eq!(
+            file_name(r"C:\Program Files\1Password\1Password.exe"),
+            "1Password.exe"
+        );
+        assert_eq!(file_name("/usr/bin/foo"), "foo");
+        assert_eq!(file_name("bare.exe"), "bare.exe");
+        assert_eq!(file_name(""), "");
+    }
+
+    #[test]
+    fn app_matches_ignores_case_and_optional_exe() {
+        // Blocklist is stored lowercased, exactly as `new`/`rebuild` prepare it.
+        let list = lowercase_filter(vec!["1Password.exe".into(), "Bitwarden".into()]);
+
+        assert!(app_matches(&list, "1password.exe")); // exact, different case
+        assert!(app_matches(&list, "1password")); // entry has .exe, target doesn't
+        assert!(app_matches(&list, "bitwarden.exe")); // entry omits .exe, target has it
+        assert!(!app_matches(&list, "notepad.exe")); // not on the list
+    }
+
+    #[test]
+    fn empty_entries_are_dropped_and_match_nothing() {
+        let list = lowercase_filter(vec!["".into(), "Notepad.exe".into()]);
+        assert_eq!(list.len(), 1);
+        assert!(!app_matches(&[], "anything.exe"));
+    }
 }

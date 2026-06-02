@@ -13,7 +13,7 @@ The tray icon offers a privacy pause + clean quit + Ajustes…, and the egui
 settings window autosaves to `config.toml` with **live-apply** for nearly
 every setting — colors, geometry, animation, fade durations, modifier
 coalescing, persistent-keys mode, position/grid/monitor, font size, drag
-toggle, and the privacy blocklist. Global hotkeys instantly pause/resume
+toggle, and the privacy blocklists. Global hotkeys instantly pause/resume
 (`Ctrl+Alt+P`) and clear the overlay (`Ctrl+Alt+C`). The overlay also
 relocates itself if its monitor gets unplugged. Labels are layout-aware
 (correct symbols, case, and AltGr on non-US keyboards), include media keys
@@ -53,8 +53,9 @@ in password managers and terminals).
 - ✅ Global hotkeys: pause/resume + clear overlay (configurable)
 - ✅ Media keys: friendly labels for Vol±, Mute, Play/Pause, Next/Prev,
   browser navigation, app launchers
-- ✅ Privacy: window-title substring blocklist (live-reload)
-- ⏳ Privacy "Smart" mode: per-app blocklist by foreground executable
+- ✅ Privacy: per-app (executable) and window-title blocklists — absolute gates
+  that silence the overlay in any mode, live-reloaded from the settings window
+- ⏳ Privacy "Smart" mode: richer per-app rules (behaves like Hotkeys for now)
 - ⏳ Multiple visual styles (Minimal, Keycap, Pill) with live preview
 - ⏳ "Edit position" mode (drag from settings without finding the handle)
 
@@ -106,8 +107,8 @@ first run. You can edit it by hand or via the settings window (tray icon →
 files and falls back to defaults rather than crashing. Nearly every overlay
 setting — position/grid/monitor, font size, duration, max keys, drag toggle,
 **colors, geometry, animation timings, modifier coalescing, persistent-keys
-mode, and the window-title blocklist** — applies live without a restart. The
-`label_mode` and filter-mode enum live in the logic thread and still need a
+mode, and the privacy blocklists (app + window-title)** — applies live without
+a restart. Only `label_mode` still lives in the logic thread and needs a
 restart; the hotkey strings need a restart to re-register.
 
 ### Overlay behavior — `[overlay]`
@@ -156,8 +157,8 @@ reverts to these values.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `mode` | `all` | `all` shows every keystroke; `hotkeys` only modifier-combos and non-character keys; `smart` adds per-app filtering (full Smart support lands in Hito 6). |
-| `app_blocklist` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Executable names where the overlay stays silent (Hito 6 wiring pending). |
+| `mode` | `all` | `all` shows every keystroke; `hotkeys` shows only modifier-combos and non-character keys; `smart` currently behaves like `hotkeys` (reserved for future per-app rules). The blocklists below apply in **every** mode. |
+| `app_blocklist` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Foreground-process executable names (the `.exe` is optional, case-insensitive); the overlay is silent while one of these apps is in front, in **any** mode. **Live-reloaded** from the settings window. |
 | `window_title_blocklist` | `[]` | Case-insensitive substrings; the overlay is silent while the foreground window's title contains any of them. Useful for credential dialogs that aren't tied to a specific .exe. **Live-reloaded** when you edit it in the settings window. |
 
 ### Global hotkeys — `[hotkeys]`
@@ -247,8 +248,9 @@ Each hito (milestone) leaves the project in a runnable state.
   Global hotkeys for pause/resume and clear. Hot-plug aware. *Still
   pending:* live-apply for `label_mode` (logic-thread refactor) and the
   "Edit position" mode bound to a hotkey.
-- [ ] **Hito 6** — Privacy filters: Smart mode with per-app executable
-  blocklist (the window-title blocklist already landed in 5c-2)
+- [x] **Hito 6** — Privacy: per-app executable blocklist (foreground process →
+  `.exe`), an absolute gate active in every mode and live-reloaded. *Future:*
+  richer per-app rules under "Smart" mode.
 - [ ] **Hito 7** — Style presets with live preview
 - [ ] **Hito 8** — Polish: auto-start option, portable .exe distribution
 

@@ -165,15 +165,33 @@ impl SettingsApp {
             });
         if self.config.filter.mode == FilterMode::Smart {
             ui.label(
-                egui::RichText::new("La lista de apps de Smart llega en Hito 6").weak(),
+                egui::RichText::new(
+                    "Smart se comporta como «Solo atajos»; las reglas por-aplicación llegarán más adelante.",
+                )
+                .weak(),
             );
         }
+        ui.label(
+            egui::RichText::new(
+                "Los bloqueos de abajo silencian el overlay en cualquier modo y se aplican sin reiniciar.",
+            )
+            .weak(),
+        );
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Ocultar overlay en estas aplicaciones:").strong());
+        ui.label(
+            egui::RichText::new(
+                "Nombre del ejecutable, sin distinción de mayúsculas; el «.exe» es opcional.",
+            )
+            .weak(),
+        );
+        string_list_editor(ui, &mut self.config.filter.app_blocklist, "ej. 1Password.exe");
 
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Ocultar overlay en ventanas cuyo título contenga:").strong());
         ui.label(
-            egui::RichText::new("Comparación sin distinción de mayúsculas. Requiere reiniciar.")
-                .weak(),
+            egui::RichText::new("Subcadena del título, sin distinción de mayúsculas.").weak(),
         );
         string_list_editor(ui, &mut self.config.filter.window_title_blocklist, "ej. Password");
     }

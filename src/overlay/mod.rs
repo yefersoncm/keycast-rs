@@ -405,8 +405,8 @@ impl OverlayApp {
 
     /// Adopt a new overlay config at runtime: re-resolve placement, rebuild the
     /// renderer if the font size changed, and re-apply the click-through style if
-    /// dragging was toggled. (Label mode / filter live in the logic thread and
-    /// still need a restart — that wiring is the next 5c step.)
+    /// dragging was toggled. (Label mode still lives in the logic thread and
+    /// needs a restart; the privacy filter is reloaded live via `apply_filter`.)
     fn apply_config(&mut self, new: OverlayConfig) {
         log::info!("Applying live config change");
         let old_font = self.config.font_size;
