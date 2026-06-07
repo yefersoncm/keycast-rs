@@ -18,6 +18,7 @@ use tiny_skia::{
 };
 
 use crate::config::{Anchor, OverlayConfig, ThemeConfig};
+use crate::overlay::styles::{self, Style};
 
 /// Gap from the canvas edge to the content (handle or keycaps). Not user-tunable
 /// because it has to leave room for the rounded keycap corners and the handle.
@@ -40,6 +41,10 @@ pub struct RenderStyle<'a> {
     pub pad_x: f32,
     pub pad_y: f32,
     pub gap: f32,
+    /// The selected visual style, which decides keycap shape/border/background
+    /// weight. Resolved from `OverlayConfig::style`; falls back to the default
+    /// style if the configured id is unknown.
+    pub style: &'static dyn Style,
 }
 
 impl<'a> From<&'a OverlayConfig> for RenderStyle<'a> {
@@ -50,6 +55,7 @@ impl<'a> From<&'a OverlayConfig> for RenderStyle<'a> {
             pad_x: c.pad_x,
             pad_y: c.pad_y,
             gap: c.gap,
+            style: styles::by_id(&c.style).unwrap_or_else(styles::default_style),
         }
     }
 }
@@ -137,6 +143,9 @@ impl Renderer {
         let widths: Vec<f32> = items.iter().map(|it| self.measure(&it.text)).collect();
         let text_height = self.line.ascent - self.line.descent;
         let keycap_h = text_height + 2.0 * style.pad_y;
+        // The keycap height is the same for every keycap this frame, so the
+        // selected style's shape (radius/border/bg weight) is computed once.
+        let shape = style.style.keycap(style.radius, keycap_h);
         let canvas_w = self.pixmap.width() as f32;
         let canvas_h = self.pixmap.height() as f32;
 
@@ -182,31 +191,36 @@ impl Renderer {
             let top = row_y - item.rise;
 
             // A held key is drawn brighter with an accent border; a released
-            // one uses the dim resting style. Colors come from the user's theme.
+            // one uses the dim resting style. Colors come from the user's theme;
+            // the selected style decides the border weight and how heavy the
+            // background reads (`bg_alpha_scale`).
+            let bg_opacity = item.opacity * shape.bg_alpha_scale;
             let (bg, border_color, border_w) = if item.lit {
                 (
-                    rgba_with_opacity(style.theme.lit_bg, item.opacity),
+                    rgba_with_opacity(style.theme.lit_bg, bg_opacity),
                     rgba_with_opacity(style.theme.lit_border, item.opacity),
-                    2.0,
+                    shape.lit_border_w,
                 )
             } else {
                 (
-                    rgba_with_opacity(style.theme.resting_bg, item.opacity),
+                    rgba_with_opacity(style.theme.resting_bg, bg_opacity),
                     rgba_with_opacity(style.theme.resting_border, item.opacity),
-                    1.5,
+                    shape.resting_border_w,
                 )
             };
-            fill_round_rect(pixmap, x, top, keycap_w, keycap_h, style.radius, bg);
-            stroke_round_rect(
-                pixmap,
-                x,
-                top,
-                keycap_w,
-                keycap_h,
-                style.radius,
-                border_w,
-                border_color,
-            );
+            fill_round_rect(pixmap, x, top, keycap_w, keycap_h, shape.radius, bg);
+            if border_w > 0.0 {
+                stroke_round_rect(
+                    pixmap,
+                    x,
+                    top,
+                    keycap_w,
+                    keycap_h,
+                    shape.radius,
+                    border_w,
+                    border_color,
+                );
+            }
 
             // Text, vertically centered on the baseline.
             let baseline = top + style.pad_y + ascent;

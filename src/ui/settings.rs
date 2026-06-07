@@ -391,7 +391,6 @@ impl SettingsApp {
                     );
                 }
             });
-        ui.label(egui::RichText::new("El estilo se aplicará en Hito 7").weak());
 
         ui.add(egui::Slider::new(&mut self.config.overlay.font_size, 12..=96).text("Tamaño (px)"));
         ui.add(
