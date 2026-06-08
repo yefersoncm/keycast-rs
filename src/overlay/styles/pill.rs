@@ -1,6 +1,7 @@
 //! Pill style: fully-rounded pill-shaped label.
 
-use super::{KeycapShape, Style};
+use super::{box_colors, KeycapCtx, Style};
+use crate::overlay::renderer::Painter;
 
 pub struct Pill;
 
@@ -13,14 +14,12 @@ impl Style for Pill {
         "Pill"
     }
 
-    /// Radius = half the keycap height, so the short ends are perfect semicircles.
-    /// Borders and background match the keycap look.
-    fn keycap(&self, _base_radius: f32, keycap_h: f32) -> KeycapShape {
-        KeycapShape {
-            radius: keycap_h / 2.0,
-            lit_border_w: 2.0,
-            resting_border_w: 1.5,
-            bg_alpha_scale: 1.0,
-        }
+    /// Same themed box as Keycap, but the radius is half the height so the short
+    /// ends are perfect semicircles.
+    fn paint(&self, p: &mut Painter, ctx: &KeycapCtx) {
+        let r = ctx.h / 2.0;
+        let (bg, border, bw) = box_colors(ctx);
+        p.fill(ctx.x, ctx.y, ctx.w, ctx.h, r, bg, 1.0);
+        p.stroke(ctx.x, ctx.y, ctx.w, ctx.h, r, bw, border, 1.0);
     }
 }

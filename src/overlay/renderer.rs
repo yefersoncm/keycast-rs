@@ -14,11 +14,12 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Context, Result};
 use fontdue::{Font, FontSettings, LineMetrics, Metrics};
 use tiny_skia::{
-    Color, FillRule, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, Transform,
+    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
+    PremultipliedColorU8, SpreadMode, Stroke, Transform,
 };
 
 use crate::config::{Anchor, OverlayConfig, ThemeConfig};
-use crate::overlay::styles::{self, Style};
+use crate::overlay::styles::{self, KeycapCtx, Style};
 
 /// Gap from the canvas edge to the content (handle or keycaps). Not user-tunable
 /// because it has to leave room for the rounded keycap corners and the handle.
@@ -57,6 +58,61 @@ impl<'a> From<&'a OverlayConfig> for RenderStyle<'a> {
             gap: c.gap,
             style: styles::by_id(&c.style).unwrap_or_else(styles::default_style),
         }
+    }
+}
+
+/// A thin drawing surface handed to a [`Style`] so it can paint a keycap's
+/// background and decoration without touching tiny-skia directly. Colors are
+/// straight RGBA tuples; the painter folds in the keycap's current fade
+/// `opacity` (times each call's `alpha_scale`), so styles can work in solid
+/// colors and let the painter handle the fade.
+pub struct Painter<'p> {
+    pixmap: &'p mut Pixmap,
+    opacity: f32,
+}
+
+impl Painter<'_> {
+    fn color(&self, rgba: [u8; 4], alpha_scale: f32) -> Color {
+        rgba_with_opacity(rgba, self.opacity * alpha_scale)
+    }
+
+    /// Fill a rounded rectangle.
+    pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: [u8; 4], alpha_scale: f32) {
+        let c = self.color(rgba, alpha_scale);
+        fill_round_rect(self.pixmap, x, y, w, h, r, c);
+    }
+
+    /// Stroke a rounded-rectangle outline of the given width.
+    pub fn stroke(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        width: f32,
+        rgba: [u8; 4],
+        alpha_scale: f32,
+    ) {
+        let c = self.color(rgba, alpha_scale);
+        stroke_round_rect(self.pixmap, x, y, w, h, r, width, c);
+    }
+
+    /// Fill a rounded rectangle with a vertical (top→bottom) linear gradient.
+    pub fn fill_vgrad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        top: [u8; 4],
+        bottom: [u8; 4],
+        alpha_scale: f32,
+    ) {
+        let top = self.color(top, alpha_scale);
+        let bottom = self.color(bottom, alpha_scale);
+        fill_round_rect_vgrad(self.pixmap, x, y, w, h, r, top, bottom);
     }
 }
 
@@ -143,9 +199,6 @@ impl Renderer {
         let widths: Vec<f32> = items.iter().map(|it| self.measure(&it.text)).collect();
         let text_height = self.line.ascent - self.line.descent;
         let keycap_h = text_height + 2.0 * style.pad_y;
-        // The keycap height is the same for every keycap this frame, so the
-        // selected style's shape (radius/border/bg weight) is computed once.
-        let shape = style.style.keycap(style.radius, keycap_h);
         let canvas_w = self.pixmap.width() as f32;
         let canvas_h = self.pixmap.height() as f32;
 
@@ -183,44 +236,34 @@ impl Renderer {
         let glyphs = &self.glyphs;
         let ascent = self.line.ascent;
 
-        let text_color = (style.theme.text[0], style.theme.text[1], style.theme.text[2]);
-        let text_alpha = style.theme.text[3];
-
         for (item, text_w) in items.iter().zip(widths.iter()) {
             let keycap_w = text_w + 2.0 * style.pad_x;
             let top = row_y - item.rise;
 
-            // A held key is drawn brighter with an accent border; a released
-            // one uses the dim resting style. Colors come from the user's theme;
-            // the selected style decides the border weight and how heavy the
-            // background reads (`bg_alpha_scale`).
-            let bg_opacity = item.opacity * shape.bg_alpha_scale;
-            let (bg, border_color, border_w) = if item.lit {
-                (
-                    rgba_with_opacity(style.theme.lit_bg, bg_opacity),
-                    rgba_with_opacity(style.theme.lit_border, item.opacity),
-                    shape.lit_border_w,
-                )
-            } else {
-                (
-                    rgba_with_opacity(style.theme.resting_bg, bg_opacity),
-                    rgba_with_opacity(style.theme.resting_border, item.opacity),
-                    shape.resting_border_w,
-                )
+            // The selected style paints the keycap background and decoration; we
+            // draw the legend text on top. Geometry, theme, and lit/resting state
+            // go in via the context; the painter folds in the fade opacity.
+            let ctx = KeycapCtx {
+                x,
+                y: top,
+                w: keycap_w,
+                h: keycap_h,
+                radius: style.radius,
+                lit: item.lit,
+                theme: style.theme,
             };
-            fill_round_rect(pixmap, x, top, keycap_w, keycap_h, shape.radius, bg);
-            if border_w > 0.0 {
-                stroke_round_rect(
-                    pixmap,
-                    x,
-                    top,
-                    keycap_w,
-                    keycap_h,
-                    shape.radius,
-                    border_w,
-                    border_color,
-                );
+            {
+                let mut painter = Painter {
+                    pixmap: &mut *pixmap,
+                    opacity: item.opacity,
+                };
+                style.style.paint(&mut painter, &ctx);
             }
+
+            // Legend color is the style's choice (defaults to the themed text).
+            let trgba = style.style.text_color(&ctx);
+            let text_color = (trgba[0], trgba[1], trgba[2]);
+            let text_alpha = trgba[3];
 
             // Text, vertically centered on the baseline.
             let baseline = top + style.pad_y + ascent;
@@ -374,6 +417,9 @@ fn stroke_round_rect(
     width: f32,
     color: Color,
 ) {
+    if width <= 0.0 {
+        return;
+    }
     let Some(path) = round_rect_path(x, y, w, h, r) else {
         return;
     };
@@ -385,6 +431,40 @@ fn stroke_round_rect(
         ..Default::default()
     };
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+/// Fill a rounded rectangle with a vertical gradient from `top` (at `y`) to
+/// `bottom` (at `y + h`). Falls back to a solid `top` fill if the gradient is
+/// degenerate (e.g. zero height).
+fn fill_round_rect_vgrad(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    top: Color,
+    bottom: Color,
+) {
+    let Some(path) = round_rect_path(x, y, w, h, r) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    match LinearGradient::new(
+        Point::from_xy(x, y),
+        Point::from_xy(x, y + h),
+        vec![
+            GradientStop::new(0.0, top),
+            GradientStop::new(1.0, bottom),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        Some(shader) => paint.shader = shader,
+        None => paint.set_color(top),
+    }
+    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
 /// Composite a coverage mask (one byte of alpha per pixel) onto the premultiplied
@@ -510,6 +590,46 @@ mod tests {
 
     fn one_item() -> Vec<DrawItem> {
         vec![DrawItem { text: "A".into(), opacity: 1.0, rise: 0.0, lit: true }]
+    }
+
+    /// Dumps one PNG per registered style (lit + resting samples) to the temp
+    /// dir for visual inspection. Run with:
+    ///   cargo test --bin keycast dump_style_gallery -- --nocapture
+    #[test]
+    fn dump_style_gallery() {
+        let items = vec![
+            DrawItem { text: "Esc".into(), opacity: 1.0, rise: 0.0, lit: true },
+            DrawItem { text: "Ctrl+Shift+S".into(), opacity: 1.0, rise: 0.0, lit: false },
+            DrawItem { text: "A".into(), opacity: 1.0, rise: 0.0, lit: true },
+            DrawItem { text: "\u{2192}".into(), opacity: 0.6, rise: 3.0, lit: false },
+        ];
+        for style in crate::overlay::styles::available() {
+            let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
+            let mut cfg = default_style();
+            cfg.style = style.id().to_string();
+            let pixmap = renderer.render(&items, Anchor::CenterLeft, false, &(&cfg).into());
+            let path = std::env::temp_dir().join(format!("keycast_style_{}.png", style.id()));
+            pixmap.save_png(&path).expect("save png");
+            println!("style `{}` -> {}", style.id(), path.display());
+        }
+    }
+
+    /// Every registered style must paint visible pixels in both the lit and the
+    /// resting state — a smoke test of the whole `Style::paint` pipeline.
+    #[test]
+    fn every_style_paints_visible_pixels() {
+        let items = vec![
+            DrawItem { text: "Esc".into(), opacity: 1.0, rise: 0.0, lit: true },
+            DrawItem { text: "Ctrl+S".into(), opacity: 1.0, rise: 0.0, lit: false },
+        ];
+        for style in crate::overlay::styles::available() {
+            let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
+            let mut cfg = default_style();
+            cfg.style = style.id().to_string();
+            let pixmap = renderer.render(&items, Anchor::BottomLeft, false, &(&cfg).into());
+            let opaque = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert!(opaque > 0, "style `{}` produced a fully transparent frame", style.id());
+        }
     }
 
     #[test]

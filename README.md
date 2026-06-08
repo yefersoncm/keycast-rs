@@ -56,7 +56,7 @@ in password managers and terminals).
 - ✅ Privacy: per-app (executable) and window-title blocklists — absolute gates
   that silence the overlay in any mode, live-reloaded from the settings window
 - ⏳ Privacy "Smart" mode: richer per-app rules (behaves like Hotkeys for now)
-- ✅ Multiple visual styles (Minimal, Keycap, Pill), live-applied to the overlay
+- ✅ Multiple visual styles (Minimal, Keycap, Pill, Elevated, Mechanical, Outline, Solid), live-applied to the overlay
 - ✅ "Edit position" mode: one-shot drag from anywhere (Ctrl+Alt+E or tray) with a live-coordinates plate
 
 ## Architecture
