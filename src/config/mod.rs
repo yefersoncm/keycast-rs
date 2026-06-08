@@ -18,6 +18,7 @@ pub struct Config {
     pub overlay: OverlayConfig,
     pub filter: FilterConfig,
     pub hotkeys: HotkeysConfig,
+    pub telemetry: TelemetryConfig,
 }
 
 impl Default for Config {
@@ -26,16 +27,24 @@ impl Default for Config {
             overlay: OverlayConfig::default(),
             filter: FilterConfig::default(),
             hotkeys: HotkeysConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }
 
 impl Config {
-    /// Path to the config file: %APPDATA%\KeyCast\config.toml
-    pub fn path() -> Result<PathBuf> {
+    /// The KeyCast data directory: %APPDATA%\KeyCast. Holds `config.toml` and,
+    /// when telemetry is opted into, the local event log.
+    pub fn dir() -> Result<PathBuf> {
         let mut path = dirs::config_dir()
             .context("Could not determine config directory (no %APPDATA%?)")?;
         path.push("KeyCast");
+        Ok(path)
+    }
+
+    /// Path to the config file: %APPDATA%\KeyCast\config.toml
+    pub fn path() -> Result<PathBuf> {
+        let mut path = Self::dir()?;
         path.push("config.toml");
         Ok(path)
     }

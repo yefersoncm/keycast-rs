@@ -213,6 +213,80 @@ impl SettingsApp {
             egui::RichText::new("Subcadena del título, sin distinción de mayúsculas.").weak(),
         );
         string_list_editor(ui, &mut self.config.filter.window_title_blocklist, "ej. Password");
+
+        ui.add_space(14.0);
+        ui.separator();
+        self.telemetry_group(ui);
+    }
+
+    /// Opt-in, privacy-first telemetry controls. Everything is off by default.
+    /// Changes apply on the next launch (telemetry is initialized at startup).
+    fn telemetry_group(&mut self, ui: &mut egui::Ui) {
+        let t = &mut self.config.telemetry;
+
+        ui.label(egui::RichText::new("Mejorar KeyCast (opcional)").strong());
+        ui.label(
+            egui::RichText::new(
+                "Datos anónimos de uso y errores para mejorar el programa. NUNCA se registran \
+                 las teclas que pulsas, los títulos de ventana ni los nombres de tus apps. \
+                 Desactivado por defecto. Detalles en PRIVACY.md.",
+            )
+            .weak(),
+        );
+
+        let mut enabled = t.enabled;
+        if ui
+            .checkbox(&mut enabled, "Compartir datos de uso anónimos")
+            .changed()
+        {
+            t.enabled = enabled;
+            if enabled {
+                // Opting in: ensure an anonymous id and record the accepted consent.
+                if t.install_id.is_empty() {
+                    t.install_id = crate::telemetry::new_install_id();
+                }
+                t.consent_version = crate::telemetry::CONSENT_VERSION;
+            }
+        }
+
+        ui.add_enabled_ui(t.enabled, |ui| {
+            ui.checkbox(
+                &mut t.transmit,
+                "Enviar informes (si hay un servidor configurado; si no, solo local)",
+            );
+        });
+
+        ui.horizontal(|ui| {
+            if ui
+                .button("Ver datos recolectados")
+                .on_hover_text("Abre la carpeta con el registro local (telemetry.jsonl)")
+                .clicked()
+            {
+                open_data_folder();
+            }
+            if ui
+                .button("Borrar datos")
+                .on_hover_text("Elimina el registro local")
+                .clicked()
+            {
+                delete_telemetry_log();
+            }
+            if ui
+                .button("Restablecer ID")
+                .on_hover_text("Genera un nuevo identificador anónimo")
+                .clicked()
+            {
+                t.install_id = crate::telemetry::new_install_id();
+            }
+        });
+
+        if !t.install_id.is_empty() {
+            let short: String = t.install_id.chars().take(8).collect();
+            ui.label(
+                egui::RichText::new(format!("ID anónimo: {short}…  ·  se aplica al reiniciar"))
+                    .weak(),
+            );
+        }
     }
 
     fn hotkeys_section(&mut self, ui: &mut egui::Ui) {
@@ -554,6 +628,23 @@ fn string_list_editor(ui: &mut egui::Ui, list: &mut Vec<String>, hint: &str) {
     });
 
     ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
+}
+
+/// Reveal the telemetry data folder in Explorer so the user can inspect or copy
+/// the local `telemetry.jsonl`. Best-effort; silently ignored if it can't open.
+fn open_data_folder() {
+    if let Some(path) = crate::telemetry::log_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        }
+    }
+}
+
+/// Delete the local telemetry log. Best-effort; missing file is fine.
+fn delete_telemetry_log() {
+    if let Some(path) = crate::telemetry::log_path() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Spanish label for a Smart per-app action.

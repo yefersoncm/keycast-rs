@@ -58,6 +58,7 @@ in password managers and terminals).
 - ✅ Privacy "Smart" mode: per-app rules (show-all vs hotkeys-only per executable) with a configurable default
 - ✅ Multiple visual styles (Minimal, Keycap, Pill, Elevated, Mechanical, Outline, Solid), live-applied to the overlay
 - ✅ "Edit position" mode: one-shot drag from anywhere (Ctrl+Alt+E or tray) with a live-coordinates plate
+- ✅ Optional privacy-first telemetry (off by default, anonymous, local-first; never keystrokes/titles/app names — see [PRIVACY.md](PRIVACY.md))
 
 ## Architecture
 
@@ -173,6 +174,22 @@ string disables the binding. **Requires restart** to re-register.
 | `toggle_privacy` | `Ctrl+Alt+P` | Pauses/resumes the overlay. Stays in sync with the tray's *Mostrar teclas* checkbox. |
 | `clear_overlay` | `Ctrl+Alt+C` | Clears any keycaps currently on screen. |
 | `edit_position` | `Ctrl+Alt+E` | Reserved for the upcoming "Edit position" mode. |
+
+### Telemetry — `[telemetry]`
+
+**Off by default.** Optional, anonymous, local-first usage/error data to improve
+the app. It **never** records your keystrokes, window titles, or app names — see
+[PRIVACY.md](PRIVACY.md) for the full data model and guarantees. Toggle it (and
+reset/delete your data) from **Settings → Privacidad**.
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `enabled` | `false` | Master opt-in. While false, telemetry is a hard no-op. |
+| `transmit` | `false` | Allow batched sending to `endpoint` (only when `enabled`). Empty `endpoint` = local only. |
+| `install_id` | `""` | Anonymous random UUID, resettable; not derived from hardware. Set when you opt in. |
+| `consent_version` | `0` | The consent revision you accepted; recording stops if the data set widens until you re-accept. |
+| `retention_days` | `30` | Days to keep the local log before trimming (`0` = forever). |
+| `endpoint` | `""` | Destination for opt-in transmission. Empty = never transmit. |
 
 ### How keys are labeled
 

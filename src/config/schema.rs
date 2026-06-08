@@ -226,7 +226,7 @@ impl Default for FilterConfig {
 }
 
 /// Global keyboard shortcuts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct HotkeysConfig {
     /// Shortcut to toggle privacy mode (clear overlay + suppress new events).
@@ -248,6 +248,50 @@ impl Default for HotkeysConfig {
             toggle_privacy: "Ctrl+Alt+P".into(),
             edit_position: "Ctrl+Alt+E".into(),
             clear_overlay: "Ctrl+Alt+C".into(),
+        }
+    }
+}
+
+/// Optional, privacy-first usage telemetry. Everything here is **off by
+/// default**: nothing is recorded or transmitted unless the user explicitly
+/// opts in. See `src/telemetry` and `PRIVACY.md` for the data model and the
+/// guarantees (no keystrokes, no app/window names, no PII).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    /// Master opt-in. While false the telemetry sink is a hard no-op.
+    pub enabled: bool,
+
+    /// Allow batched transmission to `endpoint`. Only honored when `enabled` is
+    /// also true — transmission is a second opt-in on top of local logging.
+    pub transmit: bool,
+
+    /// Anonymous, random per-install id (UUIDv4). **Not** derived from hardware;
+    /// the user can reset it from settings. Empty until the user opts in.
+    pub install_id: String,
+
+    /// Which consent version the user accepted. Recording only happens when this
+    /// equals the build's `telemetry::CONSENT_VERSION`, so widening the data set
+    /// in a future version forces a fresh consent.
+    pub consent_version: u32,
+
+    /// Days to keep the local event log before it is trimmed. 0 = keep forever.
+    pub retention_days: u32,
+
+    /// Destination URL for opt-in transmission. Empty = never transmit (the log
+    /// stays purely local).
+    pub endpoint: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            transmit: false,
+            install_id: String::new(),
+            consent_version: 0,
+            retention_days: 30,
+            endpoint: String::new(),
         }
     }
 }

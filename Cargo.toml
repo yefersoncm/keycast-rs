@@ -67,6 +67,13 @@ dirs = "5"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
+# JSON Lines for the local, human-readable telemetry log (opt-in only)
+serde_json = "1"
+
+# OS randomness for the anonymous, resettable install id (UUIDv4). Not derived
+# from hardware — see src/telemetry.
+getrandom = "0.2"
+
 # Global hotkey registration (for the toggle shortcut)
 global-hotkey = "0.5"
 

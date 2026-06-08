@@ -12,6 +12,7 @@ mod hook;
 mod hotkeys;
 mod monitors;
 mod overlay;
+mod telemetry;
 mod ui;
 
 fn main() -> Result<()> {
@@ -36,8 +37,36 @@ fn main() -> Result<()> {
     apply_cli_overrides(&mut config, std::env::args());
     log::debug!("Loaded config: {:?}", config);
 
+    // Optional, privacy-first telemetry. The sink is a hard no-op unless the
+    // user has explicitly opted in (off by default). We still install the panic
+    // hook so a crash is recorded *if* telemetry is active — never otherwise.
+    let telemetry = telemetry::Telemetry::from_config(
+        &config.telemetry,
+        telemetry::log_path().unwrap_or_default(),
+    );
+    telemetry::install_panic_hook(telemetry.clone());
+    let started = std::time::Instant::now();
+    if telemetry.is_active() {
+        log::info!("Telemetry is enabled (anonymous, local). See PRIVACY.md.");
+        let monitors = monitors::enumerate().map(|m| m.len()).unwrap_or(0);
+        telemetry.record(telemetry::Event::AppStarted {
+            os: telemetry::os(),
+            arch: telemetry::arch(),
+            lang: telemetry::lang(),
+            monitors: telemetry::count_bucket(monitors),
+        });
+        telemetry.record(telemetry::Event::snapshot(&config));
+    }
+
     // Hand off to the app coordinator which sets up all threads and runs the UI event loop
-    app::run(config)
+    let result = app::run(config);
+
+    if telemetry.is_active() {
+        telemetry.record(telemetry::Event::SessionEnded {
+            duration: telemetry::duration_bucket(started.elapsed().as_secs()),
+        });
+    }
+    result
 }
 
 /// Apply launch-flag overrides on top of the loaded config (session-only; not
