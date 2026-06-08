@@ -421,6 +421,8 @@ impl OverlayApp {
                 new.mode,
                 new.app_blocklist.clone(),
                 new.window_title_blocklist.clone(),
+                new.app_rules.clone(),
+                new.smart_default,
             ),
             Err(e) => log::warn!("Filter lock poisoned, skipping live reload: {e}"),
         }
@@ -1255,6 +1257,8 @@ mod tests {
             crate::filter::FilterMode::All,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
+            crate::filter::SmartAction::Hotkeys,
             paused.clone(),
         )));
         OverlayApp::new(

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::config::{Anchor, Config, LabelMode};
-use crate::filter::FilterMode;
+use crate::filter::{AppRule, FilterMode, SmartAction};
 use crate::monitors::{self, Monitor};
 
 /// How long after the last edit we wait before writing to disk. Debounces slider
@@ -166,10 +166,29 @@ impl SettingsApp {
         if self.config.filter.mode == FilterMode::Smart {
             ui.label(
                 egui::RichText::new(
-                    "Smart se comporta como «Solo atajos»; las reglas por-aplicación llegarán más adelante.",
+                    "Reglas por aplicación: define en qué apps se muestra todo y en cuáles solo atajos. \
+                     Las demás usan el comportamiento por defecto.",
                 )
                 .weak(),
             );
+            ui.horizontal(|ui| {
+                ui.label("Por defecto (otras apps):");
+                egui::ComboBox::from_id_source("smart_default")
+                    .selected_text(smart_action_label(self.config.filter.smart_default))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.config.filter.smart_default,
+                            SmartAction::Show,
+                            "Mostrar todo",
+                        );
+                        ui.selectable_value(
+                            &mut self.config.filter.smart_default,
+                            SmartAction::Hotkeys,
+                            "Solo atajos",
+                        );
+                    });
+            });
+            app_rules_editor(ui, &mut self.config.filter.app_rules, "ej. code.exe");
         }
         ui.label(
             egui::RichText::new(
@@ -530,6 +549,67 @@ fn string_list_editor(ui: &mut egui::Ui, list: &mut Vec<String>, hint: &str) {
         let add_click = ui.button("Agregar").clicked();
         if (enter || add_click) && !draft.trim().is_empty() {
             list.push(draft.trim().to_string());
+            draft.clear();
+        }
+    });
+
+    ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
+}
+
+/// Spanish label for a Smart per-app action.
+fn smart_action_label(a: SmartAction) -> &'static str {
+    match a {
+        SmartAction::Show => "Mostrar todo",
+        SmartAction::Hotkeys => "Solo atajos",
+    }
+}
+
+/// Editor for Smart-mode per-app rules: each row is an executable + its action
+/// (show all / hotkeys only) + a delete button, with an add row at the bottom.
+/// New rules default to "show all" since the common case is whitelisting apps
+/// where everything should be visible on top of a hotkeys-only default.
+fn app_rules_editor(ui: &mut egui::Ui, rules: &mut Vec<AppRule>, hint: &str) {
+    let draft_id = ui.make_persistent_id(("app_rules_draft", hint));
+    let mut draft: String = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<String>(draft_id).unwrap_or_default());
+
+    let mut remove: Option<usize> = None;
+    for (i, rule) in rules.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut rule.app).desired_width(180.0));
+            egui::ComboBox::from_id_source(("app_rule_action", i))
+                .selected_text(smart_action_label(rule.action))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut rule.action, SmartAction::Show, "Mostrar todo");
+                    ui.selectable_value(&mut rule.action, SmartAction::Hotkeys, "Solo atajos");
+                });
+            let btn = egui::Button::new(
+                egui::RichText::new("\u{1F5D1}") // 🗑 Wastebasket
+                    .size(15.0)
+                    .color(egui::Color32::from_gray(170)),
+            )
+            .frame(false)
+            .min_size(egui::vec2(24.0, 22.0));
+            if ui.add(btn).on_hover_text("Eliminar").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        rules.remove(i);
+    }
+
+    ui.horizontal(|ui| {
+        let resp = ui.add(egui::TextEdit::singleline(&mut draft).hint_text(hint));
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let add_click = ui.button("Agregar").clicked();
+        if (enter || add_click) && !draft.trim().is_empty() {
+            rules.push(AppRule {
+                app: draft.trim().to_string(),
+                action: SmartAction::Show,
+            });
             draft.clear();
         }
     });

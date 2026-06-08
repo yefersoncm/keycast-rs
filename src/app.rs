@@ -86,6 +86,8 @@ pub fn run(config: Config) -> Result<()> {
         config.filter.mode,
         config.filter.app_blocklist.clone(),
         config.filter.window_title_blocklist.clone(),
+        config.filter.app_rules.clone(),
+        config.filter.smart_default,
         paused.clone(),
     )));
     // Label-composition options shared with the overlay thread so edits from the

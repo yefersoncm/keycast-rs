@@ -55,7 +55,7 @@ in password managers and terminals).
   browser navigation, app launchers
 - ✅ Privacy: per-app (executable) and window-title blocklists — absolute gates
   that silence the overlay in any mode, live-reloaded from the settings window
-- ⏳ Privacy "Smart" mode: richer per-app rules (behaves like Hotkeys for now)
+- ✅ Privacy "Smart" mode: per-app rules (show-all vs hotkeys-only per executable) with a configurable default
 - ✅ Multiple visual styles (Minimal, Keycap, Pill, Elevated, Mechanical, Outline, Solid), live-applied to the overlay
 - ✅ "Edit position" mode: one-shot drag from anywhere (Ctrl+Alt+E or tray) with a live-coordinates plate
 
@@ -157,9 +157,11 @@ reverts to these values.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `mode` | `all` | `all` shows every keystroke; `hotkeys` shows only modifier-combos and non-character keys; `smart` currently behaves like `hotkeys` (reserved for future per-app rules). The blocklists below apply in **every** mode. |
+| `mode` | `all` | `all` shows every keystroke; `hotkeys` shows only modifier-combos and non-character keys; `smart` applies per-app rules (`app_rules`) with `smart_default` as the fallback. The blocklists below apply in **every** mode. |
 | `app_blocklist` | `["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"]` | Foreground-process executable names (the `.exe` is optional, case-insensitive); the overlay is silent while one of these apps is in front, in **any** mode. **Live-reloaded** from the settings window. |
 | `window_title_blocklist` | `[]` | Case-insensitive substrings; the overlay is silent while the foreground window's title contains any of them. Useful for credential dialogs that aren't tied to a specific .exe. **Live-reloaded** when you edit it in the settings window. |
+| `app_rules` | `[]` | Smart-mode per-app rules. Each is `{ app = "code.exe", action = "show" \| "hotkeys" }`: while that executable owns the foreground it shows everything (`show`) or only hotkeys (`hotkeys`), overriding `smart_default`. The `.exe` is optional and case is ignored; first match wins. Only used when `mode = smart`. **Live-reloaded.** |
+| `smart_default` | `hotkeys` | Smart-mode fallback for apps without a matching rule. `hotkeys` keeps plain typing private unless an app opts into `show`; set to `show` to flip the model (show everywhere except apps you restrict). |
 
 ### Global hotkeys — `[hotkeys]`
 

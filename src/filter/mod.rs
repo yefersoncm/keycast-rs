@@ -32,9 +32,10 @@ pub enum FilterMode {
     /// Plain text typing is hidden — passwords stay private.
     Hotkeys,
 
-    /// Currently behaves like [`FilterMode::Hotkeys`]; reserved for future
-    /// per-app rules. The app/title blocklists are absolute privacy gates
-    /// applied in *every* mode, so they are no longer tied to this mode.
+    /// Per-app rules decide loudness: while a listed app owns the foreground its
+    /// rule applies (show all / hotkeys only); every other app falls back to
+    /// `smart_default`. The app/title blocklists are absolute gates applied in
+    /// *every* mode, so "hide entirely" is handled there, not by a rule.
     Smart,
 }
 
@@ -42,6 +43,33 @@ impl Default for FilterMode {
     fn default() -> Self {
         FilterMode::All
     }
+}
+
+/// Per-app loudness in [`FilterMode::Smart`]. Hiding entirely is handled by the
+/// absolute app/title blocklists, so it isn't an action here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmartAction {
+    /// Show every keystroke (like [`FilterMode::All`]) while this app is active.
+    Show,
+    /// Show only hotkey-worthy keys (like [`FilterMode::Hotkeys`]) for this app.
+    Hotkeys,
+}
+
+impl Default for SmartAction {
+    fn default() -> Self {
+        SmartAction::Hotkeys
+    }
+}
+
+/// A Smart-mode rule: while `app` owns the foreground, apply `action`. `app` is
+/// an executable file name (the `.exe` is optional and case is ignored), matched
+/// exactly like an app-blocklist entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppRule {
+    pub app: String,
+    #[serde(default)]
+    pub action: SmartAction,
 }
 
 /// Filter that decides whether an event should reach the overlay.
@@ -54,6 +82,10 @@ pub struct Filter {
     /// Lowercased copies of `FilterConfig::window_title_blocklist`, prepared
     /// once so the per-event substring check stays a single pass.
     window_title_blocklist: Vec<String>,
+    /// Smart-mode per-app rules as `(lowercased exe, action)`; first match wins.
+    app_rules: Vec<(String, SmartAction)>,
+    /// Smart-mode fallback when no rule matches the foreground app.
+    smart_default: SmartAction,
     /// Runtime privacy switch, shared with the tray (and later a global hotkey).
     /// When set, no events pass — the overlay goes silent without restarting.
     paused: Arc<AtomicBool>,
@@ -64,28 +96,37 @@ impl Filter {
         mode: FilterMode,
         app_blocklist: Vec<String>,
         window_title_blocklist: Vec<String>,
+        app_rules: Vec<AppRule>,
+        smart_default: SmartAction,
         paused: Arc<AtomicBool>,
     ) -> Self {
         Self {
             mode,
             app_blocklist: lowercase_filter(app_blocklist),
             window_title_blocklist: lowercase_filter(window_title_blocklist),
+            app_rules: lowercase_rules(app_rules),
+            smart_default,
             paused,
         }
     }
 
-    /// Replace the mode and blocklists in place. Used by the overlay thread to
-    /// apply live edits from `config.toml` without recreating the filter — the
-    /// `paused` Arc is preserved so the tray's toggle state isn't lost.
+    /// Replace the mode, blocklists, and Smart rules in place. Used by the
+    /// overlay thread to apply live edits from `config.toml` without recreating
+    /// the filter — the `paused` Arc is preserved so the tray's toggle state
+    /// isn't lost.
     pub fn rebuild(
         &mut self,
         mode: FilterMode,
         app_blocklist: Vec<String>,
         window_title_blocklist: Vec<String>,
+        app_rules: Vec<AppRule>,
+        smart_default: SmartAction,
     ) {
         self.mode = mode;
         self.app_blocklist = lowercase_filter(app_blocklist);
         self.window_title_blocklist = lowercase_filter(window_title_blocklist);
+        self.app_rules = lowercase_rules(app_rules);
+        self.smart_default = smart_default;
     }
 
     /// Decide whether the given event should be shown on the overlay.
@@ -94,13 +135,17 @@ impl Filter {
             return false;
         }
 
-        // Absolute privacy gates, applied in *every* mode: if the foreground
-        // window matches the title blocklist (substring) or the app blocklist
-        // (executable name), the overlay stays silent. We resolve the
-        // foreground HWND once and reuse it for both checks.
-        if !self.window_title_blocklist.is_empty() || !self.app_blocklist.is_empty() {
+        // We need the foreground app for the absolute gates AND for Smart rules,
+        // so resolve the HWND once and reuse it. The executable is only queried
+        // when something actually needs it (it costs an OpenProcess).
+        let smart = self.mode == FilterMode::Smart;
+        let need_exe = !self.app_blocklist.is_empty() || smart;
+        let mut exe_lc: Option<String> = None;
+
+        if !self.window_title_blocklist.is_empty() || need_exe {
             let hwnd = foreground_window();
             if !hwnd.is_null() {
+                // Absolute title gate (every mode).
                 if !self.window_title_blocklist.is_empty() {
                     if let Some(title) = window_title(hwnd) {
                         let lc = title.to_lowercase();
@@ -109,10 +154,14 @@ impl Filter {
                         }
                     }
                 }
-                if !self.app_blocklist.is_empty() {
-                    if let Some(exe) = window_process_exe(hwnd) {
-                        if app_matches(&self.app_blocklist, &exe.to_lowercase()) {
-                            return false;
+                if need_exe {
+                    exe_lc = window_process_exe(hwnd).map(|e| e.to_lowercase());
+                    // Absolute app gate (every mode).
+                    if !self.app_blocklist.is_empty() {
+                        if let Some(ref exe) = exe_lc {
+                            if app_matches(&self.app_blocklist, exe) {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -121,8 +170,26 @@ impl Filter {
 
         match self.mode {
             FilterMode::All => true,
-            FilterMode::Hotkeys | FilterMode::Smart => is_hotkey_worthy(event),
+            FilterMode::Hotkeys => is_hotkey_worthy(event),
+            FilterMode::Smart => match self.smart_action(exe_lc.as_deref()) {
+                SmartAction::Show => true,
+                SmartAction::Hotkeys => is_hotkey_worthy(event),
+            },
         }
+    }
+
+    /// Resolve the Smart action for the foreground app: the first rule whose
+    /// executable matches, or `smart_default` when none do (or the app is
+    /// unknown).
+    fn smart_action(&self, exe_lc: Option<&str>) -> SmartAction {
+        if let Some(exe) = exe_lc {
+            for (app_lc, action) in &self.app_rules {
+                if app_eq(app_lc, exe) {
+                    return *action;
+                }
+            }
+        }
+        self.smart_default
     }
 }
 
@@ -133,6 +200,16 @@ fn lowercase_filter(items: Vec<String>) -> Vec<String> {
         .into_iter()
         .map(|s| s.to_lowercase())
         .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Lowercase each rule's executable and drop rules with an empty app, so the
+/// per-event Smart lookup is a straight comparison.
+fn lowercase_rules(rules: Vec<AppRule>) -> Vec<(String, SmartAction)> {
+    rules
+        .into_iter()
+        .map(|r| (r.app.to_lowercase(), r.action))
+        .filter(|(app, _)| !app.is_empty())
         .collect()
 }
 
@@ -191,15 +268,21 @@ fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
 
+/// An executable name with its optional trailing ".exe" stripped, for matching.
+fn base(s: &str) -> &str {
+    s.strip_suffix(".exe").unwrap_or(s)
+}
+
+/// True if two lowercased executable names refer to the same program, ignoring
+/// an optional trailing ".exe" on either side ("1Password" == "1Password.exe").
+fn app_eq(a_lc: &str, b_lc: &str) -> bool {
+    base(a_lc) == base(b_lc)
+}
+
 /// True if `exe_lc` (a lowercased executable file name) matches any entry in
-/// `blocklist_lc` (already lowercased). The trailing ".exe" is optional on
-/// either side, so "1Password" and "1Password.exe" both match the process.
+/// `blocklist_lc` (already lowercased).
 fn app_matches(blocklist_lc: &[String], exe_lc: &str) -> bool {
-    fn base(s: &str) -> &str {
-        s.strip_suffix(".exe").unwrap_or(s)
-    }
-    let target = base(exe_lc);
-    blocklist_lc.iter().any(|entry| base(entry) == target)
+    blocklist_lc.iter().any(|entry| app_eq(entry, exe_lc))
 }
 
 /// Returns true if the event represents either a modifier-combo or a
@@ -259,5 +342,52 @@ mod tests {
         let list = lowercase_filter(vec!["".into(), "Notepad.exe".into()]);
         assert_eq!(list.len(), 1);
         assert!(!app_matches(&[], "anything.exe"));
+    }
+
+    fn smart_filter(rules: Vec<AppRule>, default: SmartAction) -> Filter {
+        Filter::new(
+            FilterMode::Smart,
+            Vec::new(),
+            Vec::new(),
+            rules,
+            default,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[test]
+    fn smart_rule_matches_app_ignoring_case_and_exe() {
+        let f = smart_filter(
+            vec![AppRule { app: "Code.exe".into(), action: SmartAction::Show }],
+            SmartAction::Hotkeys,
+        );
+        // Matched app → its action, regardless of case or the optional ".exe".
+        assert_eq!(f.smart_action(Some("code.exe")), SmartAction::Show);
+        assert_eq!(f.smart_action(Some("code")), SmartAction::Show);
+    }
+
+    #[test]
+    fn smart_falls_back_to_default_when_unmatched_or_unknown() {
+        let f = smart_filter(
+            vec![AppRule { app: "code.exe".into(), action: SmartAction::Show }],
+            SmartAction::Hotkeys,
+        );
+        assert_eq!(f.smart_action(Some("notepad.exe")), SmartAction::Hotkeys);
+        // No foreground exe resolved → default.
+        assert_eq!(f.smart_action(None), SmartAction::Hotkeys);
+    }
+
+    #[test]
+    fn smart_first_matching_rule_wins_and_empties_are_dropped() {
+        let f = smart_filter(
+            vec![
+                AppRule { app: "".into(), action: SmartAction::Show }, // dropped
+                AppRule { app: "game.exe".into(), action: SmartAction::Show },
+                AppRule { app: "game.exe".into(), action: SmartAction::Hotkeys },
+            ],
+            SmartAction::Hotkeys,
+        );
+        assert_eq!(f.app_rules.len(), 2, "empty-app rule must be dropped");
+        assert_eq!(f.smart_action(Some("game.exe")), SmartAction::Show);
     }
 }

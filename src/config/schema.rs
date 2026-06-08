@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::filter::FilterMode;
+use crate::filter::{AppRule, FilterMode, SmartAction};
 
 /// Overlay appearance and positioning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +195,16 @@ pub struct FilterConfig {
     /// e.g. add "Sign in" or "Password" to hide typing in modal credential
     /// dialogs regardless of which app owns them.
     pub window_title_blocklist: Vec<String>,
+
+    /// Smart-mode per-app rules. While a listed executable owns the foreground,
+    /// its action (show all / hotkeys only) overrides `smart_default`. Only used
+    /// when `mode` is [`FilterMode::Smart`].
+    pub app_rules: Vec<AppRule>,
+
+    /// Smart-mode fallback action for apps without a matching rule. Defaults to
+    /// hotkeys-only so plain typing stays private unless an app opts into "show
+    /// all" via a rule.
+    pub smart_default: SmartAction,
 }
 
 impl Default for FilterConfig {
@@ -209,6 +219,8 @@ impl Default for FilterConfig {
                 "KeePassXC.exe".into(),
             ],
             window_title_blocklist: Vec::new(),
+            app_rules: Vec::new(),
+            smart_default: SmartAction::Hotkeys,
         }
     }
 }
