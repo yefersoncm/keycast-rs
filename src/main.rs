@@ -5,6 +5,7 @@
 use anyhow::Result;
 
 mod app;
+mod autostart;
 mod config;
 mod events;
 mod filter;

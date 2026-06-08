@@ -21,9 +21,6 @@ pub struct Monitor {
     /// out to change between sessions, we'll switch to EDID hash.
     pub id: String,
 
-    /// Human-friendly name for the UI (e.g. "Generic PnP Monitor (3440x1440)").
-    pub name: String,
-
     /// Top-left corner in virtual desktop coordinates.
     pub x: i32,
     pub y: i32,
@@ -80,7 +77,6 @@ pub fn enumerate() -> Result<Vec<Monitor>> {
             let width = (r.right - r.left).max(0) as u32;
             let height = (r.bottom - r.top).max(0) as u32;
             monitors.push(Monitor {
-                name: format!("{device} ({width}x{height})"),
                 id: device,
                 x: r.left,
                 y: r.top,
@@ -152,7 +148,6 @@ mod tests {
     fn mon(id: &str, x: i32, y: i32, w: u32, h: u32, primary: bool) -> Monitor {
         Monitor {
             id: id.into(),
-            name: id.into(),
             x,
             y,
             width: w,

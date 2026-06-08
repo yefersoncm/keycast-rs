@@ -51,6 +51,7 @@ pub fn run() -> Result<()> {
 /// One row in the sidebar; also the routing key for which panel to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
+    General,
     Position,
     Appearance,
     Labels,
@@ -60,6 +61,7 @@ enum Section {
 
 impl Section {
     const ALL: &'static [Section] = &[
+        Section::General,
         Section::Position,
         Section::Appearance,
         Section::Labels,
@@ -69,6 +71,7 @@ impl Section {
 
     fn label(self) -> &'static str {
         match self {
+            Section::General => "General",
             Section::Position => "Posición",
             Section::Appearance => "Apariencia",
             Section::Labels => "Etiquetas",
@@ -79,6 +82,7 @@ impl Section {
 
     fn subtitle(self) -> &'static str {
         match self {
+            Section::General => "Arranque y comportamiento general",
             Section::Position => "Dónde aparece el overlay",
             Section::Appearance => "Colores, geometría y animación",
             Section::Labels => "Cómo se rotulan las teclas",
@@ -104,6 +108,11 @@ struct SettingsApp {
     status: String,
     /// Which sidebar entry is currently selected.
     section: Section,
+    /// Cached "start with Windows" state. Lives in the registry (not config),
+    /// so we read it once and update on toggle rather than probe every frame.
+    autostart: bool,
+    /// Last autostart error to surface in the General panel, if any.
+    autostart_error: Option<String>,
 }
 
 impl SettingsApp {
@@ -123,7 +132,74 @@ impl SettingsApp {
             dirty: false,
             last_edit: Instant::now(),
             status: "Sin cambios".into(),
-            section: Section::Position,
+            section: Section::General,
+            autostart: crate::autostart::is_enabled(),
+            autostart_error: None,
+        }
+    }
+
+    /// General panel: start-at-login and other app-wide behavior. The autostart
+    /// toggle is backed by the Windows registry, not `config.toml`, so it isn't
+    /// part of the autosave flow — we write it immediately on change.
+    fn general_section(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.autostart;
+        if ui
+            .checkbox(&mut on, "Iniciar KeyCast al iniciar sesión en Windows")
+            .changed()
+        {
+            match crate::autostart::set(on) {
+                Ok(()) => {
+                    self.autostart = on;
+                    self.autostart_error = None;
+                }
+                Err(e) => self.autostart_error = Some(e.to_string()),
+            }
+        }
+        ui.label(
+            egui::RichText::new(
+                "Registra KeyCast en el inicio de Windows (HKCU\\…\\Run). Sin permisos de \
+                 administrador; aparece en Administrador de tareas → Inicio.",
+            )
+            .weak(),
+        );
+        if let Some(err) = &self.autostart_error {
+            ui.label(
+                egui::RichText::new(format!("No se pudo cambiar el inicio automático: {err}"))
+                    .color(egui::Color32::from_rgb(220, 100, 100)),
+            );
+        }
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Configuración").strong());
+
+        let portable = Config::is_portable();
+        let where_txt = if portable {
+            "Modo portable: la configuración se guarda junto al ejecutable."
+        } else {
+            "La configuración se guarda en %APPDATA%\\KeyCast."
+        };
+        ui.label(egui::RichText::new(where_txt).weak());
+        if let Ok(dir) = Config::dir() {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Abrir carpeta de configuración")
+                    .on_hover_text(dir.display().to_string())
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                }
+            });
+        }
+        if !portable {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Para activar el modo portable, crea un archivo vacío «{}» junto a keycast.exe.",
+                    crate::config::PORTABLE_MARKER
+                ))
+                .weak(),
+            );
         }
     }
 
@@ -368,6 +444,7 @@ impl eframe::App for SettingsApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.section {
+                            Section::General => self.general_section(ui),
                             Section::Position => self.position_panel(ui),
                             Section::Appearance => self.appearance_panel(ui),
                             Section::Labels => self.labels_section(ui),

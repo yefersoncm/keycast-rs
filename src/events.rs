@@ -3,7 +3,9 @@
 //! Keeping these in a single module makes the data flow easy to audit:
 //! - HookEvent: hook thread -> app logic
 //! - RenderCommand: app logic -> overlay thread
-//! - UiCommand: settings UI -> app logic (e.g. reload config, toggle privacy)
+//!
+//! (The settings UI runs as a separate process and shares state through
+//! `config.toml`, so there is no in-process command channel for it.)
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -77,31 +79,6 @@ pub enum RenderCommand {
         vk_code: u32,
         timestamp: Instant,
     },
-
-    /// Clear all visible labels immediately (e.g. user pressed the toggle hotkey).
-    Clear,
-
-    /// Reposition the overlay window. Used by the "Edit position" drag mode.
-    Reposition { x: i32, y: i32, monitor_id: usize },
-
-    /// Shut down the overlay (e.g. app quitting).
-    Shutdown,
-}
-
-/// Commands the settings UI sends to app logic.
-#[derive(Debug, Clone)]
-pub enum UiCommand {
-    /// User changed configuration; reload from disk.
-    ReloadConfig,
-
-    /// Toggle the privacy mode on/off (also bound to a global hotkey).
-    TogglePrivacy,
-
-    /// Enter "edit position" mode where the user drags the overlay to reposition.
-    EnterPositionEdit,
-
-    /// Exit position edit mode and persist the new position.
-    ExitPositionEdit,
 }
 
 /// Label-composition options shared between the overlay thread (which reloads

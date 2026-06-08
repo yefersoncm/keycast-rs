@@ -971,7 +971,7 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, command: RenderCommand) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, command: RenderCommand) {
         match command {
             RenderCommand::KeyDown {
                 vk_code,
@@ -991,18 +991,6 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
                     self.request_redraw();
                 }
             }
-            RenderCommand::Clear => {
-                self.keycaps.clear();
-                self.request_redraw();
-            }
-            RenderCommand::Reposition { x, y, .. } => {
-                // present() reads config.x/y every frame, so updating them here
-                // is enough to move the overlay. (Monitor mapping lands in Hito 4.)
-                self.config.x = x;
-                self.config.y = y;
-                self.request_redraw();
-            }
-            RenderCommand::Shutdown => event_loop.exit(),
         }
     }
 
@@ -1347,7 +1335,6 @@ mod tests {
     fn one_monitor() -> Vec<monitors::Monitor> {
         vec![monitors::Monitor {
             id: r"\\.\DISPLAY1".into(),
-            name: "m".into(),
             x: 0,
             y: 0,
             width: 3440,

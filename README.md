@@ -6,9 +6,11 @@ and lack proper privacy filtering for screen recordings.
 
 ## Status
 
-🚧 **Early development.** Hitos 1–5 substantially complete. A system-wide
-keyboard hook feeds a transparent, click-through overlay that shows the keys
-you press as fading keycaps, positionable anywhere across multiple monitors.
+🚧 **Active development.** Hitos 1–7 complete; Hito 8 (polish & distribution) in
+progress. A system-wide keyboard hook feeds a transparent, click-through overlay
+that shows the keys you press as fading keycaps, positionable anywhere across
+multiple monitors, with seven visual styles, Smart per-app privacy, optional
+start-with-Windows, and a portable mode.
 The tray icon offers a privacy pause + clean quit + Ajustes…, and the egui
 settings window autosaves to `config.toml` with **live-apply** for nearly
 every setting — colors, geometry, animation, fade durations, modifier
@@ -69,13 +71,12 @@ Three threads coordinated by `crossbeam-channel`:
 │  Hook thread    │ ───────────────► │  Logic thread   │ ────────────────► │ Overlay thread  │
 │ WH_KEYBOARD_LL  │                  │  Filter rules   │                   │  winit + skia   │
 └─────────────────┘                  └─────────────────┘                   └─────────────────┘
-        ▲                                     ▲                                     ▲
-        │                                     │                                     │
-        └─── Win32 message pump               │                                     │
-                                              │                            ┌────────┴────────┐
-                                              └────── UiCommand ─────────  │ Settings + tray │
-                                                                           │  eframe + egui  │
-                                                                           └─────────────────┘
+        ▲                                                                          ▲
+        │                                                                          │
+        └─── Win32 message pump                                          ┌─────────┴───────┐
+                                                                         │ Settings + tray │
+   The settings window is a separate `--settings` process; it shares     │  eframe + egui  │
+   state with the overlay through `config.toml` (no in-process channel).  └─────────────────┘
 ```
 
 See `src/` for module layout. Each subdirectory has a `mod.rs` documenting its
@@ -111,6 +112,22 @@ setting — position/grid/monitor, font size, duration, max keys, drag toggle,
 mode, the privacy blocklists (app + window-title), and `label_mode` /
 `show_modifiers_alone`** — applies live without a restart. Only the hotkey
 strings need a restart to re-register.
+
+### Start with Windows
+
+Toggle **Iniciar KeyCast al iniciar sesión** in *Settings → General*. It writes a
+value under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`
+(no admin rights needed); the entry shows up in **Task Manager → Startup apps**,
+where it can also be disabled. The registry is the source of truth, so the
+toggle reflects the real state even if you remove the entry elsewhere.
+
+### Portable mode
+
+Drop an empty file named **`keycast.portable`** next to `keycast.exe`. KeyCast
+then keeps `config.toml` and the (opt-in) telemetry log **beside the executable**
+instead of in `%APPDATA%`, so the app and its settings can travel together (e.g.
+on a USB stick). Remove the marker to return to `%APPDATA%\KeyCast`. The current
+location is shown in *Settings → General*.
 
 ### Overlay behavior — `[overlay]`
 
@@ -173,7 +190,7 @@ string disables the binding. **Requires restart** to re-register.
 |-------|---------|---------|
 | `toggle_privacy` | `Ctrl+Alt+P` | Pauses/resumes the overlay. Stays in sync with the tray's *Mostrar teclas* checkbox. |
 | `clear_overlay` | `Ctrl+Alt+C` | Clears any keycaps currently on screen. |
-| `edit_position` | `Ctrl+Alt+E` | Reserved for the upcoming "Edit position" mode. |
+| `edit_position` | `Ctrl+Alt+E` | Enters one-shot "Edit position" mode: drag the overlay from anywhere, then it persists and exits (Esc cancels). |
 
 ### Telemetry — `[telemetry]`
 
@@ -267,10 +284,21 @@ Each hito (milestone) leaves the project in a runnable state.
   hotkeys for pause/resume, clear, and **edit-position** (`Ctrl+Alt+E`): a
   one-shot drag-from-anywhere mode with a live-coordinates plate. Hot-plug aware.
 - [x] **Hito 6** — Privacy: per-app executable blocklist (foreground process →
-  `.exe`), an absolute gate active in every mode and live-reloaded. *Future:*
-  richer per-app rules under "Smart" mode.
-- [ ] **Hito 7** — Style presets with live preview
-- [ ] **Hito 8** — Polish: auto-start option, portable .exe distribution
+  `.exe`), an absolute gate active in every mode and live-reloaded.
+- [x] **Hito 7** — Style presets that render live on the overlay: Minimal,
+  Keycap, Pill, Elevated, Mechanical, Outline, and Solid, selectable from the
+  settings window (paint-per-style pipeline).
+- [x] **Privacy "Smart" mode** — per-app rules (show-all vs. hotkeys-only per
+  executable) with a configurable default, on top of the absolute blocklists.
+- [x] **Telemetry (opt-in, privacy-first)** — off by default, anonymous, and
+  local-first; never records keystrokes, window titles, or app names. See
+  [PRIVACY.md](PRIVACY.md).
+- [ ] **Hito 8** — Polish & distribution:
+  - [x] Start with Windows (per-user `Run` registry key, toggle in *General*)
+  - [x] Portable mode (config + telemetry beside the .exe via a
+    `keycast.portable` marker)
+  - [x] Dead-code cleanup (no build warnings) and docs refresh
+  - [ ] Packaged release (zip with the .exe, README, and PRIVACY)
 
 ## License
 

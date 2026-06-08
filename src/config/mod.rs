@@ -6,10 +6,38 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod schema;
 pub use schema::*;
+
+/// Marker file that, when present next to the executable, switches KeyCast into
+/// **portable mode**: `config.toml` and the telemetry log live beside the .exe
+/// instead of in `%APPDATA%`, so the app can travel with its settings (e.g. on a
+/// USB stick). The file's contents are ignored — its mere presence is the flag.
+pub const PORTABLE_MARKER: &str = "keycast.portable";
+
+/// Directory containing the running executable, if it can be resolved.
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Resolve the data directory from the (optional) executable directory and the
+/// (optional) roaming-config directory. A portable marker beside the exe wins;
+/// otherwise we use `%APPDATA%\KeyCast`. Pure so the branch logic is testable.
+fn resolve_dir(exe_dir: Option<PathBuf>, roaming: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(d) = exe_dir {
+        if d.join(PORTABLE_MARKER).exists() {
+            return Ok(d);
+        }
+    }
+    let mut path =
+        roaming.context("Could not determine config directory (no %APPDATA%?)")?;
+    path.push("KeyCast");
+    Ok(path)
+}
 
 /// Top-level configuration structure persisted to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,16 +61,23 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The KeyCast data directory: %APPDATA%\KeyCast. Holds `config.toml` and,
-    /// when telemetry is opted into, the local event log.
+    /// The KeyCast data directory. Holds `config.toml` and, when telemetry is
+    /// opted into, the local event log. Normally `%APPDATA%\KeyCast`; in
+    /// [portable mode](PORTABLE_MARKER) it's the executable's own directory.
     pub fn dir() -> Result<PathBuf> {
-        let mut path = dirs::config_dir()
-            .context("Could not determine config directory (no %APPDATA%?)")?;
-        path.push("KeyCast");
-        Ok(path)
+        resolve_dir(exe_dir(), dirs::config_dir())
     }
 
-    /// Path to the config file: %APPDATA%\KeyCast\config.toml
+    /// Whether KeyCast is running in portable mode (a [`PORTABLE_MARKER`] file
+    /// sits next to the executable). Surfaced in the settings window so the user
+    /// can see where their config lives.
+    pub fn is_portable() -> bool {
+        exe_dir()
+            .map(|d| d.join(PORTABLE_MARKER).exists())
+            .unwrap_or(false)
+    }
+
+    /// Path to the config file (`config.toml`) inside [`Config::dir`].
     pub fn path() -> Result<PathBuf> {
         let mut path = Self::dir()?;
         path.push("config.toml");
@@ -95,5 +130,51 @@ impl Config {
 
         log::debug!("Config saved to {}", path.display());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique temp directory for one test, removed on drop.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut p = std::env::temp_dir();
+            p.push(format!("keycast_test_{}_{}", tag, std::process::id()));
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn portable_marker_beside_exe_wins() {
+        let exe = TempDir::new("portable_exe");
+        std::fs::write(exe.0.join(PORTABLE_MARKER), b"").unwrap();
+        let roaming = TempDir::new("portable_roaming");
+
+        let dir = resolve_dir(Some(exe.0.clone()), Some(roaming.0.clone())).unwrap();
+        assert_eq!(dir, exe.0, "marker present → data dir is the exe dir");
+    }
+
+    #[test]
+    fn without_marker_uses_roaming_keycast() {
+        let exe = TempDir::new("plain_exe"); // no marker file
+        let roaming = TempDir::new("plain_roaming");
+
+        let dir = resolve_dir(Some(exe.0.clone()), Some(roaming.0.clone())).unwrap();
+        assert_eq!(dir, roaming.0.join("KeyCast"));
+    }
+
+    #[test]
+    fn no_roaming_and_no_marker_is_an_error() {
+        let exe = TempDir::new("noroaming_exe"); // no marker
+        assert!(resolve_dir(Some(exe.0.clone()), None).is_err());
     }
 }
