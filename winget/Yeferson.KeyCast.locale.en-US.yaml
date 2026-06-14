@@ -1,6 +1,6 @@
 # Default-locale manifest — see WINGET.md.
 PackageIdentifier: Yeferson.KeyCast
-PackageVersion: 0.2.0
+PackageVersion: 0.3.0
 PackageLocale: en-US
 Publisher: Yeferson Cordoba
 PublisherUrl: https://github.com/yefersoncm

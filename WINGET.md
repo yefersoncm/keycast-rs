@@ -28,8 +28,8 @@ winget install Microsoft.WingetCreate
 
 # Generate/refresh from a published release asset (auto-computes the hash):
 wingetcreate update Yeferson.KeyCast `
-  --version 0.2.0 `
-  --urls https://github.com/yefersoncm/keycast-rs/releases/download/v0.2.0/keycast-0.2.0-setup.exe `
+  --version 0.3.0 `
+  --urls https://github.com/yefersoncm/keycast-rs/releases/download/v0.3.0/keycast-0.3.0-setup.exe `
   --submit   # opens the PR to microsoft/winget-pkgs (needs a GitHub token)
 ```
 
@@ -41,7 +41,7 @@ Manual alternative:
 3. Test the install from the local manifests:
    `winget install --manifest winget\`
 4. Fork [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs), copy the
-   three files to `manifests/y/Yeferson/KeyCast/0.2.0/`, and open a PR. Automated
+   three files to `manifests/y/Yeferson/KeyCast/0.3.0/`, and open a PR. Automated
    validation runs on the PR; fix anything it flags.
 
 ## Keeping it updated

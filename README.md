@@ -162,8 +162,8 @@ Windows may warn you:
 Verify your download matches the published checksum before running:
 
 ```pwsh
-Get-FileHash -Algorithm SHA256 keycast-0.2.0-windows-x64.zip
-# compare the hash with the contents of keycast-0.2.0-windows-x64.zip.sha256
+Get-FileHash -Algorithm SHA256 keycast-0.3.0-windows-x64.zip
+# compare the hash with the contents of keycast-0.3.0-windows-x64.zip.sha256
 ```
 
 ## Configuration
