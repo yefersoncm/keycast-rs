@@ -1,0 +1,22 @@
+# Installer manifest — see WINGET.md.
+# Before submitting: set InstallerUrl to the PUBLIC release asset and fill
+# InstallerSha256 (from target/dist/checksums.txt or `wingetcreate`/`komac`, which
+# can generate/update this file automatically).
+PackageIdentifier: Yeferson.KeyCast
+PackageVersion: 0.2.0
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+# Inno's uninstall registry key is "{AppId}_is1" (AppId from installer/keycast.iss).
+ProductCode: "{B7A3F1C2-9D4E-4A6B-8C5F-2E1D0A9B8C7D}_is1"
+UpgradeBehavior: install
+ReleaseDate: 2026-06-13
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/yefersoncm/keycast-rs/releases/download/v0.2.0/keycast-0.2.0-setup.exe
+    InstallerSha256: REPLACE_WITH_SETUP_EXE_SHA256
+ManifestType: installer
+ManifestVersion: 1.6.0

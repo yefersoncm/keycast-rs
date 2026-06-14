@@ -1,0 +1,6 @@
+# Version manifest — see WINGET.md. Bump PackageVersion per release.
+PackageIdentifier: Yeferson.KeyCast
+PackageVersion: 0.2.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0
