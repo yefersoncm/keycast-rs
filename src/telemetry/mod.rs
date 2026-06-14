@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::config::{Config, HotkeysConfig, OverlayConfig, ThemeConfig, TelemetryConfig};
+use crate::config::{Config, HotkeysConfig, OverlayConfig, TelemetryConfig, ThemeConfig};
 
 /// Bump when the *set* of data collected changes in a way that needs fresh
 /// consent. Records made under an older consent are ignored until the user
@@ -383,7 +383,9 @@ mod tests {
         let t = Telemetry::from_config(&cfg, PathBuf::from("unused.jsonl"));
         assert!(!t.is_active(), "telemetry must be off by default");
         // Recording while inactive is a no-op (no panic, nothing written).
-        t.record(Event::FeatureUsed { feature: Feature::SettingsOpened });
+        t.record(Event::FeatureUsed {
+            feature: Feature::SettingsOpened,
+        });
     }
 
     #[test]
@@ -409,11 +411,17 @@ mod tests {
         let id = new_install_id();
         assert_eq!(id.len(), 36, "{id}");
         let parts: Vec<&str> = id.split('-').collect();
-        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
         assert!(id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
         // Version nibble is 4, variant nibble is one of 8/9/a/b.
         assert_eq!(parts[2].chars().next().unwrap(), '4');
-        assert!(matches!(parts[3].chars().next().unwrap(), '8' | '9' | 'a' | 'b'));
+        assert!(matches!(
+            parts[3].chars().next().unwrap(),
+            '8' | '9' | 'a' | 'b'
+        ));
     }
 
     #[test]
@@ -423,7 +431,9 @@ mod tests {
 
     #[test]
     fn scrub_removes_paths_quotes_emails_urls() {
-        let s = scrub(r#"failed to open C:\Users\bob\secret.txt for 'my note' see https://x.y/z or a@b.com"#);
+        let s = scrub(
+            r#"failed to open C:\Users\bob\secret.txt for 'my note' see https://x.y/z or a@b.com"#,
+        );
         assert!(!s.contains("bob"), "{s}");
         assert!(!s.contains("secret"), "{s}");
         assert!(!s.contains("my note"), "{s}");

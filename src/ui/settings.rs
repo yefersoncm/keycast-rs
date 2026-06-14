@@ -31,7 +31,11 @@ pub fn run() -> Result<()> {
     // surfaces look like the same app. Rendered larger (256px) for the
     // taskbar; Windows downscales as needed.
     if let Some((rgba, width, height)) = crate::ui::icon::rgba(256) {
-        viewport = viewport.with_icon(egui::IconData { rgba, width, height });
+        viewport = viewport.with_icon(egui::IconData {
+            rgba,
+            width,
+            height,
+        });
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -206,7 +210,11 @@ impl SettingsApp {
     fn labels_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Modo:");
-            ui.radio_value(&mut self.config.overlay.label_mode, LabelMode::Result, "result");
+            ui.radio_value(
+                &mut self.config.overlay.label_mode,
+                LabelMode::Result,
+                "result",
+            );
             ui.radio_value(
                 &mut self.config.overlay.label_mode,
                 LabelMode::Combination,
@@ -281,14 +289,20 @@ impl SettingsApp {
             )
             .weak(),
         );
-        string_list_editor(ui, &mut self.config.filter.app_blocklist, "ej. 1Password.exe");
+        string_list_editor(
+            ui,
+            &mut self.config.filter.app_blocklist,
+            "ej. 1Password.exe",
+        );
 
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Ocultar overlay en ventanas cuyo título contenga:").strong());
-        ui.label(
-            egui::RichText::new("Subcadena del título, sin distinción de mayúsculas.").weak(),
+        ui.label(egui::RichText::new("Subcadena del título, sin distinción de mayúsculas.").weak());
+        string_list_editor(
+            ui,
+            &mut self.config.filter.window_title_blocklist,
+            "ej. Password",
         );
-        string_list_editor(ui, &mut self.config.filter.window_title_blocklist, "ej. Password");
 
         ui.add_space(14.0);
         ui.separator();
@@ -421,9 +435,7 @@ impl eframe::App for SettingsApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).weak());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new("Cambios al instante · autoguardado").weak(),
-                    );
+                    ui.label(egui::RichText::new("Cambios al instante · autoguardado").weak());
                 });
             });
             ui.add_space(2.0);
@@ -554,11 +566,7 @@ impl SettingsApp {
             .selected_text(current_style)
             .show_ui(ui, |ui| {
                 for (id, name) in &self.styles {
-                    ui.selectable_value(
-                        &mut self.config.overlay.style,
-                        (*id).to_string(),
-                        *name,
-                    );
+                    ui.selectable_value(&mut self.config.overlay.style, (*id).to_string(), *name);
                 }
             });
 
@@ -572,8 +580,12 @@ impl SettingsApp {
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Geometría del keycap").strong());
         ui.add(egui::Slider::new(&mut self.config.overlay.radius, 0.0..=24.0).text("Radio (px)"));
-        ui.add(egui::Slider::new(&mut self.config.overlay.pad_x, 4.0..=32.0).text("Padding X (px)"));
-        ui.add(egui::Slider::new(&mut self.config.overlay.pad_y, 2.0..=24.0).text("Padding Y (px)"));
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.pad_x, 4.0..=32.0).text("Padding X (px)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.overlay.pad_y, 2.0..=24.0).text("Padding Y (px)"),
+        );
         ui.add(egui::Slider::new(&mut self.config.overlay.gap, 0.0..=24.0).text("Separación (px)"));
 
         ui.add_space(10.0);
@@ -608,11 +620,23 @@ impl SettingsApp {
                 }
             });
         });
-        theme_color(ui, "Fondo activo",     &mut self.config.overlay.theme.lit_bg);
-        theme_color(ui, "Borde activo",     &mut self.config.overlay.theme.lit_border);
-        theme_color(ui, "Fondo en reposo",  &mut self.config.overlay.theme.resting_bg);
-        theme_color(ui, "Borde en reposo",  &mut self.config.overlay.theme.resting_border);
-        theme_color(ui, "Texto",            &mut self.config.overlay.theme.text);
+        theme_color(ui, "Fondo activo", &mut self.config.overlay.theme.lit_bg);
+        theme_color(
+            ui,
+            "Borde activo",
+            &mut self.config.overlay.theme.lit_border,
+        );
+        theme_color(
+            ui,
+            "Fondo en reposo",
+            &mut self.config.overlay.theme.resting_bg,
+        );
+        theme_color(
+            ui,
+            "Borde en reposo",
+            &mut self.config.overlay.theme.resting_border,
+        );
+        theme_color(ui, "Texto", &mut self.config.overlay.theme.text);
     }
 }
 

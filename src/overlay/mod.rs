@@ -484,7 +484,7 @@ impl OverlayApp {
         // If a previous window is still alive, don't open another.
         if let Some(child) = self.settings_child.as_mut() {
             match child.try_wait() {
-                Ok(Some(_)) => {}                       // it exited; fall through to relaunch
+                Ok(Some(_)) => {} // it exited; fall through to relaunch
                 Ok(None) => {
                     log::info!("Settings window already open");
                     return;
@@ -585,7 +585,11 @@ impl OverlayApp {
             self.config.y,
             CANVAS_W,
             CANVAS_H,
-            if self.config.drag_enabled { "enabled" } else { "disabled" }
+            if self.config.drag_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
         );
 
         self.window = Some(window);
@@ -733,7 +737,12 @@ impl OverlayApp {
             let text = edit_plate_text(self.config.x, self.config.y, &self.edit_monitors);
             let style = (&self.config).into();
             let pixmap = renderer.render(
-                &[DrawItem { text, opacity: 1.0, rise: 0.0, lit: true }],
+                &[DrawItem {
+                    text,
+                    opacity: 1.0,
+                    rise: 0.0,
+                    lit: true,
+                }],
                 Anchor::Center,
                 false,
                 &style,
@@ -1263,7 +1272,10 @@ mod tests {
     }
 
     fn ctrl() -> Modifiers {
-        Modifiers { ctrl: true, ..Default::default() }
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
     }
 
     #[test]

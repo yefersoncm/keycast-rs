@@ -211,8 +211,17 @@ fn to_command(
 fn is_modifier_vk(vk: u32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     const MODS: &[u16] = &[
-        VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU,
-        VK_RMENU, VK_LWIN, VK_RWIN,
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
     ];
     MODS.iter().any(|&m| m as u32 == vk)
 }

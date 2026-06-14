@@ -14,9 +14,7 @@
 
 #[cfg(windows)]
 mod imp {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     /// Production mutex name. `Local\` scopes it to the current login session; the
@@ -96,7 +94,8 @@ mod imp {
             );
 
             drop(first); // closes the only handle -> frees the name
-            let again = try_acquire_named(name).expect("acquire should succeed after the first is dropped");
+            let again =
+                try_acquire_named(name).expect("acquire should succeed after the first is dropped");
             drop(again);
         }
     }

@@ -75,10 +75,7 @@ pub enum RenderCommand {
 
     /// A key was released. The overlay transitions the matching held key to its
     /// "released" state and begins fading it out.
-    KeyUp {
-        vk_code: u32,
-        timestamp: Instant,
-    },
+    KeyUp { vk_code: u32, timestamp: Instant },
 }
 
 /// Label-composition options shared between the overlay thread (which reloads
@@ -104,8 +101,10 @@ impl LabelOptions {
     /// Overwrite both fields. Called by the overlay thread on a live config
     /// reload; the logic thread sees the change on its next keystroke.
     pub fn set(&self, label_mode: LabelMode, show_modifiers_alone: bool) {
-        self.combination
-            .store(matches!(label_mode, LabelMode::Combination), Ordering::Relaxed);
+        self.combination.store(
+            matches!(label_mode, LabelMode::Combination),
+            Ordering::Relaxed,
+        );
         self.show_modifiers_alone
             .store(show_modifiers_alone, Ordering::Relaxed);
     }

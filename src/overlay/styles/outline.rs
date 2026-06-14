@@ -22,6 +22,8 @@ impl Style for Outline {
         let (bg, border, border_w) = box_colors(ctx);
         // Just enough fill for contrast behind the text.
         p.fill(ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, bg, 0.18);
-        p.stroke(ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, border_w, border, 1.0);
+        p.stroke(
+            ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, border_w, border, 1.0,
+        );
     }
 }

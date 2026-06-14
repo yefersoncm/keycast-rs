@@ -24,7 +24,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
     PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::events::{HookEvent, Modifiers};
@@ -167,12 +168,8 @@ unsafe fn read_modifier_state() -> Modifiers {
         ctrl: is_down(VK_CONTROL as i32)
             || is_down(VK_LCONTROL as i32)
             || is_down(VK_RCONTROL as i32),
-        shift: is_down(VK_SHIFT as i32)
-            || is_down(VK_LSHIFT as i32)
-            || is_down(VK_RSHIFT as i32),
-        alt: is_down(VK_MENU as i32)
-            || is_down(VK_LMENU as i32)
-            || is_down(VK_RMENU as i32),
+        shift: is_down(VK_SHIFT as i32) || is_down(VK_LSHIFT as i32) || is_down(VK_RSHIFT as i32),
+        alt: is_down(VK_MENU as i32) || is_down(VK_LMENU as i32) || is_down(VK_RMENU as i32),
         win: is_down(VK_LWIN as i32) || is_down(VK_RWIN as i32),
     }
 }
@@ -258,9 +255,7 @@ fn combo_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool, altgr: bool) 
     match vk as u16 {
         VK_LSHIFT | VK_RSHIFT | VK_SHIFT => return "Shift".into(),
         VK_LCONTROL | VK_RCONTROL | VK_CONTROL => return "Ctrl".into(),
-        VK_LMENU | VK_RMENU | VK_MENU => {
-            return if altgr { "AltGr".into() } else { "Alt".into() }
-        }
+        VK_LMENU | VK_RMENU | VK_MENU => return if altgr { "AltGr".into() } else { "Alt".into() },
         VK_LWIN | VK_RWIN => return "Win".into(),
         _ => {}
     }
@@ -404,8 +399,17 @@ unsafe fn base_char(vk: u32, scan: u32) -> Option<String> {
 /// foreground window's keyboard layout. Returns a printable string or `None`.
 ///
 /// SAFETY: valid vk/scan from a keyboard event.
-unsafe fn translate(vk: u32, scan: u32, shift: bool, ctrl: bool, alt: bool, caps: bool) -> Option<String> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT};
+unsafe fn translate(
+    vk: u32,
+    scan: u32,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    caps: bool,
+) -> Option<String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
 
     // Use the foreground window's layout so per-app layouts resolve correctly.
     let hwnd = GetForegroundWindow();
@@ -434,7 +438,15 @@ unsafe fn translate(vk: u32, scan: u32, shift: bool, ctrl: bool, alt: bool, caps
     // wFlags bit 2 (0x4): translate without modifying keyboard state. Critical so
     // we don't consume the foreground app's dead keys (e.g. Spanish accents).
     // Available since Windows 10 1607; we target Windows 11.
-    let n = ToUnicodeEx(vk, scan, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0x4, hkl);
+    let n = ToUnicodeEx(
+        vk,
+        scan,
+        key_state.as_ptr(),
+        buf.as_mut_ptr(),
+        buf.len() as i32,
+        0x4,
+        hkl,
+    );
 
     if n > 0 {
         let s = String::from_utf16_lossy(&buf[..n as usize]);
@@ -501,7 +513,10 @@ mod tests {
         };
         let scan = unsafe { MapVirtualKeyW(0x41, 0) };
         let label = vk_to_label(0x41, scan, m, false);
-        assert!(label.starts_with("Ctrl+"), "expected a chord, got: {label:?}");
+        assert!(
+            label.starts_with("Ctrl+"),
+            "expected a chord, got: {label:?}"
+        );
     }
 
     #[test]
@@ -509,7 +524,10 @@ mod tests {
         let m = Modifiers::default();
         let scan = unsafe { MapVirtualKeyW(0x31, 0) }; // '1'
         let label = vk_to_label(0x31, scan, m, false);
-        assert!(!label.starts_with("VK_"), "digit fell back to hex: {label:?}");
+        assert!(
+            !label.starts_with("VK_"),
+            "digit fell back to hex: {label:?}"
+        );
     }
 
     #[test]
@@ -553,6 +571,9 @@ mod tests {
         };
         let label = combo_label(0x31, scan, m, false, true);
         assert!(label.starts_with("AltGr+"), "got {label:?}");
-        assert!(!label.contains("Ctrl"), "AltGr must not show Ctrl: {label:?}");
+        assert!(
+            !label.contains("Ctrl"),
+            "AltGr must not show Ctrl: {label:?}"
+        );
     }
 }

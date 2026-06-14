@@ -24,11 +24,21 @@ impl Style for Elevated {
         let (bg, border, border_w) = box_colors(ctx);
 
         // Soft drop shadow: same footprint, nudged down a few pixels.
-        p.fill(ctx.x, ctx.y + 3.0, ctx.w, ctx.h, ctx.radius, [0, 0, 0, 140], 0.55);
+        p.fill(
+            ctx.x,
+            ctx.y + 3.0,
+            ctx.w,
+            ctx.h,
+            ctx.radius,
+            [0, 0, 0, 140],
+            0.55,
+        );
 
         // Face: top-lit vertical gradient over the themed background.
         let top = lighten(bg, 0.20);
         p.fill_vgrad(ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, top, bg, 1.0);
-        p.stroke(ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, border_w, border, 1.0);
+        p.stroke(
+            ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, border_w, border, 1.0,
+        );
     }
 }

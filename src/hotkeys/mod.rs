@@ -6,10 +6,7 @@
 //! overlay can match an incoming event to the action it should trigger.
 
 use anyhow::{Context, Result};
-use global_hotkey::{
-    hotkey::HotKey,
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-};
+use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::config::HotkeysConfig;
 
@@ -28,8 +25,7 @@ impl Registered {
     /// (already-taken combos, parse errors); a failure logs a warning and the
     /// other bindings still come up so the user gets partial functionality.
     pub fn build(cfg: &HotkeysConfig) -> Result<Self> {
-        let manager = GlobalHotKeyManager::new()
-            .context("create global hotkey manager")?;
+        let manager = GlobalHotKeyManager::new().context("create global hotkey manager")?;
         let toggle_privacy = register_one(&manager, "toggle_privacy", &cfg.toggle_privacy);
         let clear_overlay = register_one(&manager, "clear_overlay", &cfg.clear_overlay);
         let edit_position = register_one(&manager, "edit_position", &cfg.edit_position);
@@ -91,7 +87,11 @@ fn normalize(spec: &str) -> String {
     spec.split('+')
         .map(|tok| {
             let t = tok.trim();
-            if t.eq_ignore_ascii_case("Win") { "Super".to_string() } else { t.to_string() }
+            if t.eq_ignore_ascii_case("Win") {
+                "Super".to_string()
+            } else {
+                t.to_string()
+            }
         })
         .collect::<Vec<_>>()
         .join("+")

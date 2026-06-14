@@ -303,9 +303,26 @@ fn is_hotkey_worthy(event: &HookEvent) -> bool {
 
     // Navigation and editing keys that aren't text input
     let special_keys: &[u16] = &[
-        VK_ESCAPE, VK_TAB, VK_RETURN, VK_BACK, VK_DELETE, VK_INSERT, VK_HOME, VK_END,
-        VK_PRIOR, VK_NEXT, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_PRINT, VK_SNAPSHOT,
-        VK_SCROLL, VK_PAUSE, VK_CAPITAL, VK_NUMLOCK,
+        VK_ESCAPE,
+        VK_TAB,
+        VK_RETURN,
+        VK_BACK,
+        VK_DELETE,
+        VK_INSERT,
+        VK_HOME,
+        VK_END,
+        VK_PRIOR,
+        VK_NEXT,
+        VK_UP,
+        VK_DOWN,
+        VK_LEFT,
+        VK_RIGHT,
+        VK_PRINT,
+        VK_SNAPSHOT,
+        VK_SCROLL,
+        VK_PAUSE,
+        VK_CAPITAL,
+        VK_NUMLOCK,
     ];
 
     special_keys.iter().any(|&k| k as u32 == event.vk_code)
@@ -358,7 +375,10 @@ mod tests {
     #[test]
     fn smart_rule_matches_app_ignoring_case_and_exe() {
         let f = smart_filter(
-            vec![AppRule { app: "Code.exe".into(), action: SmartAction::Show }],
+            vec![AppRule {
+                app: "Code.exe".into(),
+                action: SmartAction::Show,
+            }],
             SmartAction::Hotkeys,
         );
         // Matched app → its action, regardless of case or the optional ".exe".
@@ -369,7 +389,10 @@ mod tests {
     #[test]
     fn smart_falls_back_to_default_when_unmatched_or_unknown() {
         let f = smart_filter(
-            vec![AppRule { app: "code.exe".into(), action: SmartAction::Show }],
+            vec![AppRule {
+                app: "code.exe".into(),
+                action: SmartAction::Show,
+            }],
             SmartAction::Hotkeys,
         );
         assert_eq!(f.smart_action(Some("notepad.exe")), SmartAction::Hotkeys);
@@ -381,9 +404,18 @@ mod tests {
     fn smart_first_matching_rule_wins_and_empties_are_dropped() {
         let f = smart_filter(
             vec![
-                AppRule { app: "".into(), action: SmartAction::Show }, // dropped
-                AppRule { app: "game.exe".into(), action: SmartAction::Show },
-                AppRule { app: "game.exe".into(), action: SmartAction::Hotkeys },
+                AppRule {
+                    app: "".into(),
+                    action: SmartAction::Show,
+                }, // dropped
+                AppRule {
+                    app: "game.exe".into(),
+                    action: SmartAction::Show,
+                },
+                AppRule {
+                    app: "game.exe".into(),
+                    action: SmartAction::Hotkeys,
+                },
             ],
             SmartAction::Hotkeys,
         );

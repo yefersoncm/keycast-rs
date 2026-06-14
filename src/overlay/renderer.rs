@@ -77,7 +77,16 @@ impl Painter<'_> {
     }
 
     /// Fill a rounded rectangle.
-    pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: [u8; 4], alpha_scale: f32) {
+    pub fn fill(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        rgba: [u8; 4],
+        alpha_scale: f32,
+    ) {
         let c = self.color(rgba, alpha_scale);
         fill_round_rect(self.pixmap, x, y, w, h, r, c);
     }
@@ -271,8 +280,8 @@ impl Renderer {
             for ch in item.text.chars() {
                 if let Some(g) = glyphs.get(&ch) {
                     let gx = (pen + g.metrics.xmin as f32).round() as i32;
-                    let gy = (baseline - g.metrics.ymin as f32 - g.metrics.height as f32)
-                        .round() as i32;
+                    let gy =
+                        (baseline - g.metrics.ymin as f32 - g.metrics.height as f32).round() as i32;
                     let glyph_opacity = item.opacity * (text_alpha as f32 / 255.0);
                     composite_mask(
                         pixmap,
@@ -376,7 +385,16 @@ fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 fn draw_handle(pixmap: &mut Pixmap, x: f32, y: f32) {
     let (w, h) = (HANDLE_W, HANDLE_H);
     fill_round_rect(pixmap, x, y, w, h, 6.0, Color::from_rgba8(40, 42, 52, 180));
-    stroke_round_rect(pixmap, x, y, w, h, 6.0, 1.5, Color::from_rgba8(96, 165, 250, 200));
+    stroke_round_rect(
+        pixmap,
+        x,
+        y,
+        w,
+        h,
+        6.0,
+        1.5,
+        Color::from_rgba8(96, 165, 250, 200),
+    );
 
     let dot = Color::from_rgba8(175, 185, 205, 220);
     let cx = x + w / 2.0;
@@ -391,7 +409,13 @@ fn draw_handle(pixmap: &mut Pixmap, x: f32, y: f32) {
                 let mut paint = Paint::default();
                 paint.set_color(dot);
                 paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
     }
@@ -404,7 +428,13 @@ fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, 
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
-    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
 }
 
 fn stroke_round_rect(
@@ -454,17 +484,20 @@ fn fill_round_rect_vgrad(
     match LinearGradient::new(
         Point::from_xy(x, y),
         Point::from_xy(x, y + h),
-        vec![
-            GradientStop::new(0.0, top),
-            GradientStop::new(1.0, bottom),
-        ],
+        vec![GradientStop::new(0.0, top), GradientStop::new(1.0, bottom)],
         SpreadMode::Pad,
         Transform::identity(),
     ) {
         Some(shader) => paint.shader = shader,
         None => paint.set_color(top),
     }
-    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
 }
 
 /// Composite a coverage mask (one byte of alpha per pixel) onto the premultiplied
@@ -568,12 +601,37 @@ mod tests {
         let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
 
         let items = vec![
-            DrawItem { text: "Ctrl+Shift+S".into(), opacity: 1.0, rise: 0.0, lit: true },
-            DrawItem { text: "a".into(), opacity: 1.0, rise: 0.0, lit: true },
-            DrawItem { text: "F5".into(), opacity: 1.0, rise: 0.0, lit: false },
-            DrawItem { text: "Win+\u{2192}".into(), opacity: 1.0, rise: 0.0, lit: false },
+            DrawItem {
+                text: "Ctrl+Shift+S".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: true,
+            },
+            DrawItem {
+                text: "a".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: true,
+            },
+            DrawItem {
+                text: "F5".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: false,
+            },
+            DrawItem {
+                text: "Win+\u{2192}".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: false,
+            },
             // Deep into the fade-out: partial opacity and a visible upward drift.
-            DrawItem { text: "Enter".into(), opacity: 0.45, rise: 4.5, lit: false },
+            DrawItem {
+                text: "Enter".into(),
+                opacity: 0.45,
+                rise: 4.5,
+                lit: false,
+            },
         ];
 
         let cfg = default_style();
@@ -589,7 +647,12 @@ mod tests {
     }
 
     fn one_item() -> Vec<DrawItem> {
-        vec![DrawItem { text: "A".into(), opacity: 1.0, rise: 0.0, lit: true }]
+        vec![DrawItem {
+            text: "A".into(),
+            opacity: 1.0,
+            rise: 0.0,
+            lit: true,
+        }]
     }
 
     /// Dumps one PNG per registered style (lit + resting samples) to the temp
@@ -598,10 +661,30 @@ mod tests {
     #[test]
     fn dump_style_gallery() {
         let items = vec![
-            DrawItem { text: "Esc".into(), opacity: 1.0, rise: 0.0, lit: true },
-            DrawItem { text: "Ctrl+Shift+S".into(), opacity: 1.0, rise: 0.0, lit: false },
-            DrawItem { text: "A".into(), opacity: 1.0, rise: 0.0, lit: true },
-            DrawItem { text: "\u{2192}".into(), opacity: 0.6, rise: 3.0, lit: false },
+            DrawItem {
+                text: "Esc".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: true,
+            },
+            DrawItem {
+                text: "Ctrl+Shift+S".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: false,
+            },
+            DrawItem {
+                text: "A".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: true,
+            },
+            DrawItem {
+                text: "\u{2192}".into(),
+                opacity: 0.6,
+                rise: 3.0,
+                lit: false,
+            },
         ];
         for style in crate::overlay::styles::available() {
             let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
@@ -619,8 +702,18 @@ mod tests {
     #[test]
     fn every_style_paints_visible_pixels() {
         let items = vec![
-            DrawItem { text: "Esc".into(), opacity: 1.0, rise: 0.0, lit: true },
-            DrawItem { text: "Ctrl+S".into(), opacity: 1.0, rise: 0.0, lit: false },
+            DrawItem {
+                text: "Esc".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: true,
+            },
+            DrawItem {
+                text: "Ctrl+S".into(),
+                opacity: 1.0,
+                rise: 0.0,
+                lit: false,
+            },
         ];
         for style in crate::overlay::styles::available() {
             let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
@@ -628,7 +721,11 @@ mod tests {
             cfg.style = style.id().to_string();
             let pixmap = renderer.render(&items, Anchor::BottomLeft, false, &(&cfg).into());
             let opaque = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
-            assert!(opaque > 0, "style `{}` produced a fully transparent frame", style.id());
+            assert!(
+                opaque > 0,
+                "style `{}` produced a fully transparent frame",
+                style.id()
+            );
         }
     }
 
@@ -637,7 +734,10 @@ mod tests {
         let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
         let cfg = default_style();
         renderer.render(&[], Anchor::BottomLeft, true, &(&cfg).into());
-        assert!(renderer.handle_rect().is_none(), "handle must be hidden when there are no keys");
+        assert!(
+            renderer.handle_rect().is_none(),
+            "handle must be hidden when there are no keys"
+        );
     }
 
     #[test]
@@ -645,7 +745,10 @@ mod tests {
         let mut renderer = Renderer::new(960, 160, 32).expect("renderer");
         let cfg = default_style();
         renderer.render(&one_item(), Anchor::BottomLeft, false, &(&cfg).into());
-        assert!(renderer.handle_rect().is_none(), "no handle when drag is disabled");
+        assert!(
+            renderer.handle_rect().is_none(),
+            "no handle when drag is disabled"
+        );
     }
 
     #[test]
@@ -656,7 +759,10 @@ mod tests {
         let (hx, _hy, hw, _hh) = renderer.handle_rect().expect("handle drawn");
         // For a left anchor the handle hugs the canvas margin and the keys sit
         // exactly HANDLE_GAP to its right.
-        assert!((hx - MARGIN).abs() < 0.1, "handle x = {hx}, expected MARGIN = {MARGIN}");
+        assert!(
+            (hx - MARGIN).abs() < 0.1,
+            "handle x = {hx}, expected MARGIN = {MARGIN}"
+        );
         let _ = hw + HANDLE_GAP; // gap is the design contract; ensure it's referenced
     }
 
@@ -671,7 +777,13 @@ mod tests {
         let (hx, _hy, hw, _hh) = renderer.handle_rect().expect("handle drawn");
         // Handle must be inside the canvas and clearly NOT at the left margin.
         let canvas_w = 960.0;
-        assert!(hx > MARGIN + 100.0, "handle should be far from the left margin; got x = {hx}");
-        assert!(hx + hw < canvas_w - MARGIN, "handle should not overrun the right margin");
+        assert!(
+            hx > MARGIN + 100.0,
+            "handle should be far from the left margin; got x = {hx}"
+        );
+        assert!(
+            hx + hw < canvas_w - MARGIN,
+            "handle should not overrun the right margin"
+        );
     }
 }

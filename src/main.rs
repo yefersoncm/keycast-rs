@@ -1,6 +1,9 @@
 // Hide console window on Windows in release builds.
 // In debug builds we keep it visible so we can see println!/log output.
-#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 use anyhow::Result;
 
@@ -19,10 +22,7 @@ mod ui;
 
 fn main() -> Result<()> {
     // Initialize logger: RUST_LOG=debug cargo run for verbose output
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
-    )
-    .init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Settings window runs as a separate process (launched from the tray), so a
     // second eframe/winit event loop never shares the overlay process. Detect the

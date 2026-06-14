@@ -33,8 +33,7 @@ fn resolve_dir(exe_dir: Option<PathBuf>, roaming: Option<PathBuf>) -> Result<Pat
             return Ok(d);
         }
     }
-    let mut path =
-        roaming.context("Could not determine config directory (no %APPDATA%?)")?;
+    let mut path = roaming.context("Could not determine config directory (no %APPDATA%?)")?;
     path.push("KeyCast");
     Ok(path)
 }
@@ -107,7 +106,11 @@ impl Config {
             Err(e) => {
                 // Don't crash on a malformed config — fall back to defaults but warn loudly.
                 // The user's broken file stays on disk so they can fix it.
-                log::warn!("Config at {} is malformed: {}. Using defaults.", path.display(), e);
+                log::warn!(
+                    "Config at {} is malformed: {}. Using defaults.",
+                    path.display(),
+                    e
+                );
                 Ok(Self::default())
             }
         }
@@ -122,8 +125,7 @@ impl Config {
                 .with_context(|| format!("Failed to create {}", parent.display()))?;
         }
 
-        let text = toml::to_string_pretty(self)
-            .context("Failed to serialize config to TOML")?;
+        let text = toml::to_string_pretty(self).context("Failed to serialize config to TOML")?;
 
         std::fs::write(&path, text)
             .with_context(|| format!("Failed to write {}", path.display()))?;

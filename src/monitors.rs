@@ -129,14 +129,14 @@ pub fn grid_cell_position(monitor: &Monitor, cell: u8, w: u32, h: u32) -> (i32, 
     let (w, h) = (w as i32, h as i32);
     let (mw, mh) = (monitor.width as i32, monitor.height as i32);
     let x = match col {
-        0 => monitor.x,                    // left band
-        1 => monitor.x + (mw - w) / 2,     // horizontally centered
-        _ => monitor.x + mw - w,           // right band
+        0 => monitor.x,                // left band
+        1 => monitor.x + (mw - w) / 2, // horizontally centered
+        _ => monitor.x + mw - w,       // right band
     };
     let y = match row {
-        0 => monitor.y,                    // top band
-        1 => monitor.y + (mh - h) / 2,     // vertically centered
-        _ => monitor.y + mh - h,           // bottom band
+        0 => monitor.y,                // top band
+        1 => monitor.y + (mh - h) / 2, // vertically centered
+        _ => monitor.y + mh - h,       // bottom band
     };
     (x, y)
 }

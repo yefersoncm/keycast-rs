@@ -65,7 +65,9 @@ pub trait Style: Send + Sync {
 pub fn default_keycap(p: &mut Painter, ctx: &KeycapCtx) {
     let (bg, border, border_w) = box_colors(ctx);
     p.fill(ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, bg, 1.0);
-    p.stroke(ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, border_w, border, 1.0);
+    p.stroke(
+        ctx.x, ctx.y, ctx.w, ctx.h, ctx.radius, border_w, border, 1.0,
+    );
 }
 
 /// (background, border, border width) for the current lit/resting state.
@@ -79,7 +81,11 @@ fn box_colors(ctx: &KeycapCtx) -> ([u8; 4], [u8; 4], f32) {
 
 /// Mix a color toward white by `t` (0 = unchanged, 1 = white). Alpha preserved.
 fn lighten(rgba: [u8; 4], t: f32) -> [u8; 4] {
-    let f = |c: u8| (c as f32 + (255.0 - c as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let f = |c: u8| {
+        (c as f32 + (255.0 - c as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     [f(rgba[0]), f(rgba[1]), f(rgba[2]), rgba[3]]
 }
 
@@ -144,7 +150,10 @@ mod tests {
     #[test]
     fn registry_has_unique_ids_and_a_default() {
         let styles = available();
-        assert!(styles.len() >= 7, "expected the new styles to be registered");
+        assert!(
+            styles.len() >= 7,
+            "expected the new styles to be registered"
+        );
         let mut ids: Vec<&str> = styles.iter().map(|s| s.id()).collect();
         ids.sort_unstable();
         let n = ids.len();

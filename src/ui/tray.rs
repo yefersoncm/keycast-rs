@@ -52,7 +52,8 @@ impl Tray {
             .context("append 'Ajustes' menu item")?;
         menu.append(&PredefinedMenuItem::separator())
             .context("append menu separator")?;
-        menu.append(&quit_item).context("append 'Salir' menu item")?;
+        menu.append(&quit_item)
+            .context("append 'Salir' menu item")?;
 
         let icon = make_icon().context("build tray icon image")?;
         let tray = TrayIconBuilder::new()

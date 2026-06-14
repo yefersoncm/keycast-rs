@@ -40,7 +40,8 @@ pub fn is_enabled() -> bool {
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
         let subkey = wide(RUN_KEY);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+            != ERROR_SUCCESS
         {
             return false;
         }
@@ -79,7 +80,13 @@ fn enable() -> std::io::Result<()> {
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
         let subkey = wide(RUN_KEY);
-        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
         if rc != ERROR_SUCCESS {
             return Err(std::io::Error::from_raw_os_error(rc as i32));
         }
@@ -105,7 +112,13 @@ fn disable() -> std::io::Result<()> {
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
         let subkey = wide(RUN_KEY);
-        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
         if rc != ERROR_SUCCESS {
             return Err(std::io::Error::from_raw_os_error(rc as i32));
         }
