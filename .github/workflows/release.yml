@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: # manual run: builds + uploads artifacts, does NOT publish a Release.
+
+permissions:
+  contents: write # needed to create the GitHub Release on tag pushes.
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build, package & publish
+    runs-on: windows-latest
+    env:
+      # "true" only when every Azure Trusted Signing secret is set. When false the
+      # signing steps are skipped and the release ships unsigned (checksums only).
+      # Provision these later to start signing automatically — see SIGNING.md.
+      SIGN_AVAILABLE: >-
+        ${{ secrets.AZURE_TENANT_ID != ''
+        && secrets.AZURE_CLIENT_ID != ''
+        && secrets.AZURE_CLIENT_SECRET != ''
+        && secrets.AZURE_CODE_SIGNING_ENDPOINT != ''
+        && secrets.AZURE_CODE_SIGNING_ACCOUNT != ''
+        && secrets.AZURE_CERT_PROFILE != '' }}
+      # Consumed by the `sign` tool via DefaultAzureCredential (EnvironmentCredential).
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"') { throw 'Cannot read version from Cargo.toml' }
+          if ($tagVer -ne $Matches[1]) { throw "Tag $tagVer does not match Cargo.toml version $($Matches[1])" }
+          Write-Host "Version OK: $tagVer"
+
+      - name: Test
+        run: cargo test
+
+      - name: Build release
+        run: cargo build --release
+
+      # --- Code signing (optional; skipped unless the Azure secrets are set) ---
+      - name: Install signing tool
+        if: env.SIGN_AVAILABLE == 'true'
+        run: dotnet tool install --global sign --prerelease
+
+      - name: Sign keycast.exe
+        if: env.SIGN_AVAILABLE == 'true'
+        shell: pwsh
+        run: >-
+          sign code trusted-signing target/release/keycast.exe
+          --trusted-signing-endpoint "$env:AZURE_CODE_SIGNING_ENDPOINT"
+          --trusted-signing-account "$env:AZURE_CODE_SIGNING_ACCOUNT"
+          --trusted-signing-certificate-profile "$env:AZURE_CERT_PROFILE"
+        env:
+          AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT: ${{ secrets.AZURE_CODE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Package portable zip + installer
+        shell: pwsh
+        run: pwsh -File dist.ps1 -NoBuild -Installer
+
+      - name: Sign installer
+        if: env.SIGN_AVAILABLE == 'true'
+        shell: pwsh
+        run: >-
+          sign code trusted-signing (Get-ChildItem target/dist/keycast-*-setup.exe).FullName
+          --trusted-signing-endpoint "$env:AZURE_CODE_SIGNING_ENDPOINT"
+          --trusted-signing-account "$env:AZURE_CODE_SIGNING_ACCOUNT"
+          --trusted-signing-certificate-profile "$env:AZURE_CERT_PROFILE"
+        env:
+          AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT: ${{ secrets.AZURE_CODE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+
+      - name: Compute checksums (after signing)
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem 'target/dist/keycast-*-windows-x64.zip') +
+                   @(Get-ChildItem 'target/dist/keycast-*-setup.exe')
+          $lines = foreach ($f in $files) {
+            "$((Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower())  $($f.Name)"
+          }
+          $lines | Set-Content 'target/dist/checksums.txt' -Encoding ascii
+          Get-Content 'target/dist/checksums.txt'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycast-release
+          path: |
+            target/dist/keycast-*-windows-x64.zip
+            target/dist/keycast-*-setup.exe
+            target/dist/checksums.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/dist/keycast-*-windows-x64.zip
+            target/dist/keycast-*-setup.exe
+            target/dist/checksums.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
