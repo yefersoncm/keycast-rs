@@ -121,6 +121,43 @@ These resources come from `build.rs` (Windows-only, via the `winresource` and
 the embedded `assets\keycast.ico` with
 `cargo test ui::icon::tests::dump_ico -- --ignored --nocapture`.
 
+### Packaging a release
+
+`dist.ps1` produces a versioned, portable distribution zip:
+
+```pwsh
+pwsh -File dist.ps1            # build + package
+pwsh -File dist.ps1 -NoBuild   # package the existing target\release\keycast.exe
+```
+
+It builds the release binary, stages it with the docs (`README.md`, `PRIVACY.md`,
+`LICENSE`, `CHANGELOG.md`) plus a `keycast.portable` marker, and writes
+`target\dist\keycast-<version>-windows-x64.zip` together with a
+`...zip.sha256` checksum. The package is **portable by default** — `config.toml`
+and the (opt-in) telemetry log live next to the .exe; delete the `keycast.portable`
+marker after extracting to switch to `%APPDATA%\KeyCast` instead.
+
+### First run on Windows
+
+KeyCast is a small, unsigned, open-source binary, so the first time you run it
+Windows may warn you:
+
+- **SmartScreen** ("Windows protected your PC", *unknown publisher*) — click
+  **More info → Run anyway**. The warning appears because the file hasn't built up
+  download reputation yet, not because anything is wrong.
+- **Antivirus** — KeyCast installs a global keyboard hook (that is *how* it sees
+  the keys you press in order to draw them), the same Windows API that keyloggers
+  use, so heuristic scanners may flag it. KeyCast is open source and **never sends
+  your keystrokes anywhere** — see [PRIVACY.md](PRIVACY.md). It runs without
+  administrator rights (`asInvoker`).
+
+Verify your download matches the published checksum before running:
+
+```pwsh
+Get-FileHash -Algorithm SHA256 keycast-0.2.0-windows-x64.zip
+# compare the hash with the contents of keycast-0.2.0-windows-x64.zip.sha256
+```
+
 ## Configuration
 
 Configuration lives at `%APPDATA%\KeyCast\config.toml` and is auto-created on
@@ -324,7 +361,9 @@ Each hito (milestone) leaves the project in a runnable state.
   - [x] Single-instance guard — a second launch (e.g. start-with-Windows *and* a
     manual run) exits cleanly instead of stacking a second keyboard hook and
     overlay (the `--settings` window is exempt)
-  - [ ] Packaged release (zip with the .exe, README, and PRIVACY)
+  - [x] Packaged release — `dist.ps1` builds a versioned, portable zip
+    (`keycast-<version>-windows-x64.zip`) with the .exe, README, PRIVACY,
+    CHANGELOG, and a SHA-256 checksum
 
 ## License
 
