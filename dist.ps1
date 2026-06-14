@@ -83,8 +83,13 @@ $setup = $null
 if ($Installer) {
     $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
     if (-not $iscc) {
-        $guess = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-        if (Test-Path $guess) { $iscc = $guess }
+        foreach ($guess in @(
+                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+            if (Test-Path $guess) { $iscc = $guess; break }
+        }
     }
     if (-not $iscc) {
         Write-Warning "Inno Setup (iscc) not found - skipping installer. Install it with 'choco install innosetup' or put iscc on PATH."
