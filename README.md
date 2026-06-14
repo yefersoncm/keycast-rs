@@ -6,8 +6,8 @@ and lack proper privacy filtering for screen recordings.
 
 ## Status
 
-🚧 **Active development.** Hitos 1–7 complete; Hito 8 (polish & distribution) in
-progress. A system-wide keyboard hook feeds a transparent, click-through overlay
+🚧 **Active development.** Hitos 1–8 complete (the roadmap is done through polish &
+distribution). A system-wide keyboard hook feeds a transparent, click-through overlay
 that shows the keys you press as fading keycaps, positionable anywhere across
 multiple monitors, with seven visual styles, Smart per-app privacy, optional
 start-with-Windows, and a portable mode.
@@ -350,7 +350,7 @@ Each hito (milestone) leaves the project in a runnable state.
 - [x] **Telemetry (opt-in, privacy-first)** — off by default, anonymous, and
   local-first; never records keystrokes, window titles, or app names. See
   [PRIVACY.md](PRIVACY.md).
-- [ ] **Hito 8** — Polish & distribution:
+- [x] **Hito 8** — Polish & distribution:
   - [x] Start with Windows (per-user `Run` registry key, toggle in *General*)
   - [x] Portable mode (config + telemetry beside the .exe via a
     `keycast.portable` marker)
