@@ -65,6 +65,11 @@ dirs = "5"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
+# WMI subscription for brightness-change events (WmiMonitorBrightnessEvent). The
+# brightness keys are handled by firmware and never reach the keyboard hook, so
+# this is the only way to reflect them. See src/brightness.rs.
+wmi = "0.14"
+
 # JSON Lines for the local, human-readable telemetry log (opt-in only)
 serde_json = "1"
 

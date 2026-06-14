@@ -41,12 +41,21 @@ pub fn run(config: Config) -> Result<()> {
     // thread with a message pump, which the hook module owns internally.
     let hook_handle = std::thread::Builder::new()
         .name("keycast-hook".into())
-        .spawn(move || {
-            if let Err(e) = crate::hook::run(hook_tx) {
-                log::error!("Hook thread crashed: {:?}", e);
+        .spawn({
+            let hook_tx = hook_tx.clone();
+            move || {
+                if let Err(e) = crate::hook::run(hook_tx) {
+                    log::error!("Hook thread crashed: {:?}", e);
+                }
             }
         })?;
     log::info!("Hook thread spawned");
+
+    // Brightness keys bypass the keyboard hook (firmware-handled), so observe the
+    // WMI brightness-change event and feed it into the same pipeline. Detached;
+    // self-disables if WMI is unavailable.
+    crate::brightness::spawn(hook_tx);
+    log::info!("Brightness observer spawned");
 
     // Build the event loop on the main thread; its proxy is how other threads
     // feed render commands into the overlay.
@@ -149,8 +158,8 @@ fn logic_loop(
                     Err(_) => break, // hook channel closed
                 };
                 log::debug!(
-                    "event vk={:#04X} down={} label={:?}",
-                    event.vk_code, event.is_down, event.result_label
+                    "event vk={:#04X} scan={:#04X} down={} label={:?}",
+                    event.vk_code, event.scan_code, event.is_down, event.result_label
                 );
                 // A held key fires WM_KEYDOWN repeatedly at the typematic rate;
                 // forward only the first down (and the eventual up) so the overlay

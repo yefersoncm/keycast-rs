@@ -21,6 +21,10 @@ pub struct HookEvent {
     /// Windows virtual-key code (VK_*). Useful for filtering by key category.
     pub vk_code: u32,
 
+    /// Hardware scan code. The discriminator for keys that share the unassigned
+    /// `VK 0xFF` placeholder (laptop hardware-feature keys like mic-mute).
+    pub scan_code: u32,
+
     /// Label in "result" mode: the character the keys produced, with Shift/AltGr
     /// absorbed (e.g. `~`, `A`, `!`); plain shortcuts stay as combos (`Ctrl+C`).
     pub result_label: String,

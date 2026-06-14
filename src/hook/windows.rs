@@ -136,6 +136,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let scan = kb_struct.scanCode;
         let event = HookEvent {
             vk_code: vk,
+            scan_code: scan,
             result_label: vk_to_label(vk, scan, modifiers, caps_on),
             combo_label: combo_label(vk, scan, modifiers, caps_on, altgr),
             is_down,
