@@ -54,8 +54,13 @@ pub fn run(config: Config) -> Result<()> {
     // Brightness keys bypass the keyboard hook (firmware-handled), so observe the
     // WMI brightness-change event and feed it into the same pipeline. Detached;
     // self-disables if WMI is unavailable.
-    crate::brightness::spawn(hook_tx);
+    crate::brightness::spawn(hook_tx.clone());
     log::info!("Brightness observer spawned");
+
+    // Fn+F8 (power mode) is likewise firmware-absorbed; observe the resulting
+    // effective-power-mode change instead. Self-disables on failure.
+    crate::power_mode::register(hook_tx);
+    log::info!("Power-mode observer registered");
 
     // Build the event loop on the main thread; its proxy is how other threads
     // feed render commands into the overlay.

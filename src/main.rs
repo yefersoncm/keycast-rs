@@ -17,6 +17,7 @@ mod hook;
 mod hotkeys;
 mod monitors;
 mod overlay;
+mod power_mode;
 mod single_instance;
 mod telemetry;
 mod ui;
