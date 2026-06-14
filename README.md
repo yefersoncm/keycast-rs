@@ -101,6 +101,25 @@ For verbose logs during development:
 $env:RUST_LOG="debug"; cargo run
 ```
 
+### The release binary
+
+`cargo build --release` produces a self-contained `target\release\keycast.exe`:
+
+- **Embedded icon + version info** — the executable carries the KeyCast icon and
+  fills in *Properties → Details* (product name, version, company), generated at
+  build time by `build.rs` from the same vector icon used for the tray.
+- **Application manifest** — declares Per-Monitor-V2 DPI awareness (crisp overlay
+  on scaled / multi-monitor setups) and `asInvoker` (no administrator rights and
+  no UAC prompt — a low-level keyboard hook does not need elevation).
+- **No VC++ Redistributable required** — the MSVC C runtime (VCRuntime) is linked
+  statically, so the binary runs on a clean Windows install. The UCRT stays
+  dynamic (it ships with Windows 10/11).
+
+These resources come from `build.rs` (Windows-only, via the `winresource` and
+`static_vcruntime` build dependencies). After changing the icon design, regenerate
+the embedded `assets\keycast.ico` with
+`cargo test ui::icon::tests::dump_ico -- --ignored --nocapture`.
+
 ## Configuration
 
 Configuration lives at `%APPDATA%\KeyCast\config.toml` and is auto-created on
@@ -298,6 +317,9 @@ Each hito (milestone) leaves the project in a runnable state.
   - [x] Portable mode (config + telemetry beside the .exe via a
     `keycast.portable` marker)
   - [x] Dead-code cleanup (no build warnings) and docs refresh
+  - [x] Self-contained release binary — embedded icon + version info + app
+    manifest (Per-Monitor-V2 DPI, `asInvoker`), MSVC VCRuntime linked statically
+    (runs without the VC++ Redistributable)
   - [ ] Packaged release (zip with the .exe, README, and PRIVACY)
 
 ## License

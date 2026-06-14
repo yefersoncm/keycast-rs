@@ -12,11 +12,6 @@ readme = "README.md"
 name = "keycast"
 path = "src/main.rs"
 
-# Hide console window on Windows in release builds (the binary is GUI-only)
-[package.metadata.winres]
-OriginalFilename = "keycast.exe"
-ProductName = "KeyCast"
-
 [dependencies]
 # Windows API bindings - using -sys variant for lighter footprint
 # We need: keyboard hooks, layered windows, monitor enumeration, foreground window
@@ -88,6 +83,17 @@ anyhow = "1"
 
 # Channel utilities for inter-thread communication
 crossbeam-channel = "0.5"
+
+# Windows-only: embed icon/version/manifest into the .exe and statically link the
+# VCRuntime so the shipped binary runs without the VC++ Redistributable. See build.rs.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+static_vcruntime = "2"
+
+[dev-dependencies]
+# Encodes the multi-resolution assets/keycast.ico from the same vector icon used
+# for the tray (see the `dump_ico` test in src/ui/icon.rs).
+ico = "0.3"
 
 [profile.release]
 opt-level = 3

@@ -104,6 +104,28 @@ mod tests {
             println!("wrote {}", path.display());
         }
     }
+
+    /// Generates the multi-resolution `assets/keycast.ico` that `build.rs` embeds
+    /// into keycast.exe, from the *same* vector icon used for the tray/taskbar so
+    /// the Explorer/Task-Manager icon matches the in-app one. The .ico is committed
+    /// so a fresh clone builds with the icon; this test only needs re-running when
+    /// the icon design changes. Run explicitly:
+    /// `cargo test ui::icon::tests::dump_ico -- --ignored --nocapture`
+    #[test]
+    #[ignore = "writes assets/keycast.ico into the repo; run on demand to regenerate"]
+    fn dump_ico() {
+        let mut dir = ico::IconDir::new(ico::ResourceType::Icon);
+        for size in [16u32, 24, 32, 48, 64, 128, 256] {
+            let (data, w, h) = rgba(size).expect("render");
+            let image = ico::IconImage::from_rgba_data(w, h, data);
+            dir.add_entry(ico::IconDirEntry::encode(&image).expect("encode ico entry"));
+        }
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/keycast.ico");
+        std::fs::create_dir_all(out.parent().unwrap()).expect("create assets dir");
+        let file = std::fs::File::create(&out).expect("create keycast.ico");
+        dir.write(file).expect("write keycast.ico");
+        println!("wrote {}", out.display());
+    }
 }
 
 /// Return the icon as a straight (non-premultiplied) RGBA8 buffer plus its
