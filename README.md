@@ -291,13 +291,29 @@ dead keys (e.g. accents).
   once released, so the overlay reflects what's physically down. Auto-repeat is
   ignored; rapid consecutive taps of the same key collapse into `×N`.
 - **Special keys** — non-character keys get readable names (`Enter`, `↑`, `F5`,
-  `PgUp`). The `Fn` key (which Windows reports as the unassigned code `0xFF`) is
-  labeled `Fn` instead of a raw hex code.
+  `PgUp`). Some laptop "hardware-feature" keys reach Windows as the unassigned
+  code `0xFF`, distinguishable only by scan code; KeyCast maps the ones it knows
+  (e.g. mic-mute → `Mic`) and falls back to `Fn` otherwise.
 - **Media / volume / browser keys** — `Mute`, `Vol+`/`Vol−`, `Play/Pause`,
-  `Next`/`Prev`, `Web ←`/`Web →`, `Refresh`, `Mail`, `Sleep`, etc. (Brightness
-  and mic-mute on most laptops bypass `WH_KEYBOARD_LL` via HID Consumer-page
-  reports and aren't visible to a standard keyboard hook — they'd need a
-  Raw Input listener.)
+  `Next`/`Prev`, `Web ←`/`Web →`, `Refresh`, `Mail`, `Sleep`, etc.
+- **Laptop hardware-feature keys (Fn row)** — vendor- and model-specific, and
+  many are handled by the laptop firmware before Windows sees them. What KeyCast
+  can show depends on how each key is delivered:
+    - Keys that emit a virtual key or a known scan code (mic-mute, volume, media,
+      PrtSc) are shown directly.
+    - **Brightness** keys are firmware-absorbed (no keypress reaches any app), so
+      KeyCast reflects the *result* via Windows' brightness-change event
+      (`Brillo X%`); at 0 % / 100 % there is no change, so there is nothing to show.
+    - The **power-mode** key (e.g. ThinkPad Fn+F8) is shown by its effect via the
+      Windows effective-power-mode change (`Rendimiento: …`).
+    - Some Fn combos handled purely by ACPI / the vendor hotkey driver produce
+      **no signal at all** — no virtual key, scan code, HID report, or WMI event —
+      and **cannot be shown by any third-party app**.
+
+  > **Tested on a Lenovo ThinkPad T14 Gen 6.** Which keys are catchable, and their
+  > scan codes, vary by manufacturer and model. To see what your hardware emits
+  > for an unlabeled key, run `cargo run --example input_probe` and press it; new
+  > scan-code mappings go in `src/hook/windows.rs`.
 - **Chord coalescing** — with `coalesce_modifiers = true`, building up a chord
   (Ctrl → Shift → S) replaces the existing keycap instead of stacking new
   ones, so the audience sees one keycap that grows in place.
