@@ -13,12 +13,19 @@
 .PARAMETER NoBuild
     Skip `cargo build --release` and package the existing target\release\keycast.exe.
 
+.PARAMETER Installer
+    Also build the Inno Setup installer (keycast-<version>-setup.exe) if the Inno
+    Setup compiler (iscc) is available.
+
 .EXAMPLE
     pwsh -File dist.ps1
+.EXAMPLE
+    pwsh -File dist.ps1 -Installer
 #>
 [CmdletBinding()]
 param(
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$Installer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,6 +78,29 @@ $hash    = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
 $sumFile = "$zip.sha256"
 "$hash  $name.zip" | Set-Content -Path $sumFile -Encoding ascii
 
+# --- Optional installer (Inno Setup) ---
+$setup = $null
+if ($Installer) {
+    $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+    if (-not $iscc) {
+        $guess = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+        if (Test-Path $guess) { $iscc = $guess }
+    }
+    if (-not $iscc) {
+        Write-Warning "Inno Setup (iscc) not found - skipping installer. Install it with 'choco install innosetup' or put iscc on PATH."
+    }
+    else {
+        Write-Host 'Building installer (Inno Setup)...' -ForegroundColor DarkGray
+        & $iscc "/DMyAppVersion=$version" 'installer\keycast.iss'
+        if ($LASTEXITCODE -ne 0) { throw "iscc failed (exit $LASTEXITCODE)." }
+        $setup = Join-Path $distRoot "keycast-$version-setup.exe"
+        if (Test-Path $setup) {
+            $setupHash = (Get-FileHash -Algorithm SHA256 -Path $setup).Hash.ToLower()
+            "$setupHash  keycast-$version-setup.exe" | Set-Content -Path "$setup.sha256" -Encoding ascii
+        }
+    }
+}
+
 # --- Report ---
 $sizeMB = '{0:N2}' -f ((Get-Item $zip).Length / 1MB)
 Write-Host ''
@@ -78,3 +108,8 @@ Write-Host 'Done.' -ForegroundColor Green
 Write-Host "  zip    : $zip  ($sizeMB MB)"
 Write-Host "  sha256 : $hash"
 Write-Host "  sums   : $sumFile"
+if ($setup -and (Test-Path $setup)) {
+    $setupMB = '{0:N2}' -f ((Get-Item $setup).Length / 1MB)
+    Write-Host "  setup  : $setup  ($setupMB MB)"
+    Write-Host "  sha256 : $setupHash"
+}

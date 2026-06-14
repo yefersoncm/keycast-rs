@@ -126,8 +126,9 @@ the embedded `assets\keycast.ico` with
 `dist.ps1` produces a versioned, portable distribution zip:
 
 ```pwsh
-pwsh -File dist.ps1            # build + package
-pwsh -File dist.ps1 -NoBuild   # package the existing target\release\keycast.exe
+pwsh -File dist.ps1             # build + package the portable zip
+pwsh -File dist.ps1 -NoBuild    # package the existing target\release\keycast.exe
+pwsh -File dist.ps1 -Installer  # also build the Inno Setup installer (.exe)
 ```
 
 It builds the release binary, stages it with the docs (`README.md`, `PRIVACY.md`,
@@ -136,6 +137,13 @@ It builds the release binary, stages it with the docs (`README.md`, `PRIVACY.md`
 `...zip.sha256` checksum. The package is **portable by default** — `config.toml`
 and the (opt-in) telemetry log live next to the .exe; delete the `keycast.portable`
 marker after extracting to switch to `%APPDATA%\KeyCast` instead.
+
+**Installer** — `-Installer` (or building `installer\keycast.iss` directly with the
+[Inno Setup](https://jrsoftware.org/isinfo.php) compiler `iscc`) produces
+`keycast-<version>-setup.exe`: a **per-user** install (no admin / no UAC) into
+`%LocalAppData%\Programs\KeyCast` with a Start-menu shortcut, an optional desktop
+icon, an optional "start with Windows" task, and a clean uninstaller. The portable
+zip and the installer are both produced; the zip stays the no-install option.
 
 ### First run on Windows
 
