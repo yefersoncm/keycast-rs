@@ -4,6 +4,30 @@ All notable changes to KeyCast are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added — special / multimedia key precision (Hito 10)
+
+- **Microphone-mute** labeled as `Mic`. The key reaches Windows as the unassigned
+  `VK 0xFF` and is identified by its scan code (independent of the Fn/FnLock mode).
+- **Auto-repeat suppression** — a held key no longer floods the overlay; only the
+  first press (and the release) is shown.
+- **Brightness** changes shown as `Brillo X%` via the Windows brightness-change
+  event. The brightness keys themselves are firmware-absorbed (invisible to any
+  app); at 0 % / 100 % there is no change, so nothing is shown.
+- **Power mode** changes shown as `Rendimiento: …` via the Windows
+  effective-power-mode notification (e.g. ThinkPad Fn+F8).
+- `examples/input_probe.rs` — a diagnostic that logs how each key is delivered
+  (keyboard hook / Raw Input HID / WM_APPCOMMAND), to discover scan codes on other
+  hardware.
+
+### Notes
+
+- Special-key behavior was characterised on a **Lenovo ThinkPad T14 Gen 6**; scan
+  codes and which keys are catchable vary by manufacturer and model. Some Fn keys
+  (handled purely by ACPI / the vendor hotkey driver, e.g. F10–F12 on this model)
+  produce no signal any third-party app can observe.
+
 ## [0.2.0] - 2026-06-13
 
 First packaged release. A system-wide keyboard hook drives a transparent,

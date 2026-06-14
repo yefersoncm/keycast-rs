@@ -6,8 +6,8 @@ and lack proper privacy filtering for screen recordings.
 
 ## Status
 
-🚧 **Active development.** Hitos 1–9 complete (through polish, distribution, and CI /
-release automation). A system-wide keyboard hook feeds a transparent, click-through overlay
+🚧 **Active development.** Hitos 1–10 complete (through polish, distribution, CI /
+release automation, and special-key precision). A system-wide keyboard hook feeds a transparent, click-through overlay
 that shows the keys you press as fading keycaps, positionable anywhere across
 multiple monitors, with seven visual styles, Smart per-app privacy, optional
 start-with-Windows, and a portable mode.
@@ -400,6 +400,19 @@ Each hito (milestone) leaves the project in a runnable state.
     gated on secrets so it stays off until provisioned (see [SIGNING.md](SIGNING.md))
   - [x] winget manifests prepared ([`winget/`](winget/), [WINGET.md](WINGET.md)) —
     submission deferred until the repo / a release is public
+- [x] **Hito 10** — Special / multimedia key precision (characterised on a Lenovo
+  ThinkPad T14 Gen 6 — see [the key-labeling notes](#how-keys-are-labeled)):
+  - [x] Microphone-mute labeled `Mic` (by scan code under the `VK 0xFF` placeholder)
+  - [x] Auto-repeat suppression (a held key no longer floods the overlay)
+  - [x] Brightness shown as `Brillo X%` via the Windows brightness-change event
+    (the keys are firmware-absorbed; reflected by effect)
+  - [x] Power mode shown as `Rendimiento: …` via the effective-power-mode event
+    (e.g. Fn+F8)
+  - [x] `examples/input_probe.rs` diagnostic for discovering key delivery / scan
+    codes on other hardware
+  - Raw Input (HID) for external keyboards was evaluated and **declined**: media /
+    volume keys already arrive as virtual keys on essentially all keyboards, so a
+    HID listener would mostly double-count them
 
 ## License
 
