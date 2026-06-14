@@ -61,6 +61,7 @@ in password managers and terminals).
 - ✅ Multiple visual styles (Minimal, Keycap, Pill, Elevated, Mechanical, Outline, Solid), live-applied to the overlay
 - ✅ "Edit position" mode: one-shot drag from anywhere (Ctrl+Alt+E or tray) with a live-coordinates plate
 - ✅ Optional privacy-first telemetry (off by default, anonymous, local-first; never keystrokes/titles/app names — see [PRIVACY.md](PRIVACY.md))
+- ✅ Single-instance: a second launch bows out cleanly instead of stacking a duplicate keyboard hook and overlay
 
 ## Architecture
 
@@ -320,6 +321,9 @@ Each hito (milestone) leaves the project in a runnable state.
   - [x] Self-contained release binary — embedded icon + version info + app
     manifest (Per-Monitor-V2 DPI, `asInvoker`), MSVC VCRuntime linked statically
     (runs without the VC++ Redistributable)
+  - [x] Single-instance guard — a second launch (e.g. start-with-Windows *and* a
+    manual run) exits cleanly instead of stacking a second keyboard hook and
+    overlay (the `--settings` window is exempt)
   - [ ] Packaged release (zip with the .exe, README, and PRIVACY)
 
 ## License

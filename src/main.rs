@@ -13,6 +13,7 @@ mod hook;
 mod hotkeys;
 mod monitors;
 mod overlay;
+mod single_instance;
 mod telemetry;
 mod ui;
 
@@ -30,6 +31,17 @@ fn main() -> Result<()> {
         log::info!("Launching settings window (--settings)");
         return ui::settings::run();
     }
+
+    // Only one overlay process per session: a second launch (e.g. start-with-Windows
+    // plus a manual run) would stack a second keyboard hook and a second overlay.
+    // The `--settings` subprocess handled above never reaches this, so it's exempt.
+    let _single_instance = match single_instance::try_acquire() {
+        Some(guard) => guard,
+        None => {
+            log::info!("Another KeyCast instance is already running; exiting this one.");
+            return Ok(());
+        }
+    };
 
     log::info!("KeyCast-rs starting (v{})", env!("CARGO_PKG_VERSION"));
 
