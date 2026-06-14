@@ -141,6 +141,42 @@ pub fn grid_cell_position(monitor: &Monitor, cell: u8, w: u32, h: u32) -> (i32, 
     (x, y)
 }
 
+/// Pick a sensible on-screen position for an overlay of `w`x`h`.
+///
+/// If `(x, y)` already sits on a connected monitor it's kept as-is (and we report
+/// which monitor that is). Otherwise — e.g. the saved monitor was unplugged — the
+/// overlay is moved onto `preferred_id` if it's still connected, else the primary
+/// monitor, near its top-left. Returns `(x, y, monitor_id)`.
+pub fn place(
+    monitors: &[Monitor],
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    preferred_id: &str,
+) -> (i32, i32, String) {
+    if let Some(m) = monitor_at(monitors, x, y) {
+        return (x, y, m.id.clone());
+    }
+
+    let target = monitors
+        .iter()
+        .find(|m| m.id == preferred_id)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first());
+
+    match target {
+        Some(m) => {
+            // Inset a little; clamp so the top-left corner stays on the monitor
+            // even if the overlay is wider/taller than it.
+            let nx = (m.x + 80).min(m.x + (m.width as i32 - w as i32).max(0));
+            let ny = (m.y + 80).min(m.y + (m.height as i32 - h as i32).max(0));
+            (nx, ny, m.id.clone())
+        }
+        None => (x, y, preferred_id.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,41 +262,5 @@ mod tests {
         assert_eq!((x1, y1), (0, 0));
         let (x9, _) = grid_cell_position(&m, 9, 960, 160);
         assert_eq!(x9, 1280 - 960); // right band, still >= 0 here
-    }
-}
-
-/// Pick a sensible on-screen position for an overlay of `w`x`h`.
-///
-/// If `(x, y)` already sits on a connected monitor it's kept as-is (and we report
-/// which monitor that is). Otherwise — e.g. the saved monitor was unplugged — the
-/// overlay is moved onto `preferred_id` if it's still connected, else the primary
-/// monitor, near its top-left. Returns `(x, y, monitor_id)`.
-pub fn place(
-    monitors: &[Monitor],
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    preferred_id: &str,
-) -> (i32, i32, String) {
-    if let Some(m) = monitor_at(monitors, x, y) {
-        return (x, y, m.id.clone());
-    }
-
-    let target = monitors
-        .iter()
-        .find(|m| m.id == preferred_id)
-        .or_else(|| monitors.iter().find(|m| m.is_primary))
-        .or_else(|| monitors.first());
-
-    match target {
-        Some(m) => {
-            // Inset a little; clamp so the top-left corner stays on the monitor
-            // even if the overlay is wider/taller than it.
-            let nx = (m.x + 80).min(m.x + (m.width as i32 - w as i32).max(0));
-            let ny = (m.y + 80).min(m.y + (m.height as i32 - h as i32).max(0));
-            (nx, ny, m.id.clone())
-        }
-        None => (x, y, preferred_id.to_string()),
     }
 }

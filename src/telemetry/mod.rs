@@ -124,6 +124,7 @@ pub enum Feature {
 /// Known, non-fatal error kinds worth counting to improve reliability. Closed
 /// set — no message, no context that could carry user data.
 #[allow(dead_code)] // call sites land in the category-D wiring pass
+#[allow(clippy::enum_variant_names)] // the shared `Failed` suffix is intentional and reads clearly
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -391,10 +392,12 @@ mod tests {
     #[test]
     fn opt_in_needs_current_consent_and_an_id() {
         // Enabled but stale consent / missing id → still inactive.
-        let mut cfg = TelemetryConfig::default();
-        cfg.enabled = true;
-        cfg.install_id = new_install_id();
-        cfg.consent_version = CONSENT_VERSION - 1;
+        let mut cfg = TelemetryConfig {
+            enabled: true,
+            install_id: new_install_id(),
+            consent_version: CONSENT_VERSION - 1,
+            ..Default::default()
+        };
         assert!(!Telemetry::from_config(&cfg, PathBuf::new()).is_active());
 
         cfg.consent_version = CONSENT_VERSION;

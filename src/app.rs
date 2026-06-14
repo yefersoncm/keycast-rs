@@ -1,10 +1,10 @@
 //! Application coordinator.
 //!
 //! Wires together the three threads from the README:
-//!   1. Hook thread     — installs WH_KEYBOARD_LL, emits `HookEvent`s.
-//!   2. Logic thread    — filters events and composes display labels, forwarding
-//!                        `RenderCommand`s into the overlay via the winit proxy.
-//!   3. Overlay (main)  — runs the winit event loop and draws the keycaps.
+//!   1. Hook thread — installs WH_KEYBOARD_LL, emits `HookEvent`s.
+//!   2. Logic thread — filters events and composes display labels, forwarding
+//!      `RenderCommand`s into the overlay via the winit proxy.
+//!   3. Overlay (main) — runs the winit event loop and draws the keycaps.
 //!
 //! The winit `EventLoop` must be built and run on the main thread, and its
 //! `EventLoopProxy` is how the logic thread injects keystrokes into the loop —

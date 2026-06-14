@@ -304,6 +304,7 @@ impl OverlayApp {
     ///     primary if the saved monitor is gone, with the keycaps centered.
     ///   - Free mode: keep the saved spot, but rescue it onto a connected monitor
     ///     if it's now off-screen.
+    ///
     /// Only mutates in-memory state — moves triggered by a monitor being
     /// unplugged are not persisted, so the saved preference returns when the
     /// monitor (and a restart) does.

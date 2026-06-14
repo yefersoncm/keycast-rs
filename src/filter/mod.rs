@@ -23,8 +23,10 @@ use crate::events::HookEvent;
 /// Filter strictness level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum FilterMode {
     /// Show every keystroke. Most permissive — useful for tutorials.
+    #[default]
     All,
 
     /// Only show keystrokes that include a modifier (Ctrl/Alt/Win/Shift)
@@ -39,27 +41,17 @@ pub enum FilterMode {
     Smart,
 }
 
-impl Default for FilterMode {
-    fn default() -> Self {
-        FilterMode::All
-    }
-}
-
 /// Per-app loudness in [`FilterMode::Smart`]. Hiding entirely is handled by the
 /// absolute app/title blocklists, so it isn't an action here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum SmartAction {
     /// Show every keystroke (like [`FilterMode::All`]) while this app is active.
     Show,
     /// Show only hotkey-worthy keys (like [`FilterMode::Hotkeys`]) for this app.
+    #[default]
     Hotkeys,
-}
-
-impl Default for SmartAction {
-    fn default() -> Self {
-        SmartAction::Hotkeys
-    }
 }
 
 /// A Smart-mode rule: while `app` owns the foreground, apply `action`. `app` is

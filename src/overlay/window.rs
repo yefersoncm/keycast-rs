@@ -143,7 +143,7 @@ impl LayeredWindow {
         info.bmiHeader.biHeight = -height;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB as u32;
+        info.bmiHeader.biCompression = BI_RGB;
 
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bitmap = CreateDIBSection(

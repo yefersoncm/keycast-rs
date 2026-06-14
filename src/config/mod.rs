@@ -41,22 +41,12 @@ fn resolve_dir(exe_dir: Option<PathBuf>, roaming: Option<PathBuf>) -> Result<Pat
 /// Top-level configuration structure persisted to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)] // missing fields fall back to Default::default()
+#[derive(Default)]
 pub struct Config {
     pub overlay: OverlayConfig,
     pub filter: FilterConfig,
     pub hotkeys: HotkeysConfig,
     pub telemetry: TelemetryConfig,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            overlay: OverlayConfig::default(),
-            filter: FilterConfig::default(),
-            hotkeys: HotkeysConfig::default(),
-            telemetry: TelemetryConfig::default(),
-        }
-    }
 }
 
 impl Config {

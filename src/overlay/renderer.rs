@@ -9,6 +9,12 @@
 //! (cached per char, since the font size is fixed) and composite their coverage
 //! masks onto the pixmap by hand.
 
+// Several low-level paint helpers take many positional geometry/color args
+// (x, y, w, h, radius, colors, opacity). Bundling them into structs would add
+// indirection without clarity at this scale and cut against the paint-per-style
+// design, so we accept the arg count here.
+#![allow(clippy::too_many_arguments)]
+
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Context, Result};
@@ -479,8 +485,10 @@ fn fill_round_rect_vgrad(
     let Some(path) = round_rect_path(x, y, w, h, r) else {
         return;
     };
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
     match LinearGradient::new(
         Point::from_xy(x, y),
         Point::from_xy(x, y + h),
