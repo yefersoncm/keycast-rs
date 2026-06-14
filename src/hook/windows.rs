@@ -208,7 +208,7 @@ fn vk_to_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool) -> String {
 
     // Other named non-text keys take priority over character translation (so Tab
     // stays "Tab", not a literal tab character).
-    if let Some(name) = named_key(vk as u16) {
+    if let Some(name) = named_key(vk as u16, scan) {
         return with_prefixes(name, mods);
     }
 
@@ -262,7 +262,7 @@ fn combo_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool, altgr: bool) 
 
     let core = if (VK_F1 as u32..=VK_F24 as u32).contains(&vk) {
         format!("F{}", vk - VK_F1 as u32 + 1)
-    } else if let Some(name) = named_key(vk as u16) {
+    } else if let Some(name) = named_key(vk as u16, scan) {
         name.to_string()
     } else {
         base_key_label(vk, scan, mods, caps_on)
@@ -300,7 +300,7 @@ fn with_mods(core: &str, mods: Modifiers, altgr: bool) -> String {
 /// fingerprint, and similar "hardware feature" keys directly through HID
 /// Consumer-page reports that bypass the keyboard input pipeline entirely.
 /// Those need a separate Raw Input listener (`WM_INPUT`) to be observed.
-fn named_key(vk: u16) -> Option<&'static str> {
+fn named_key(vk: u16, scan: u32) -> Option<&'static str> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     Some(match vk {
         VK_SPACE => "Space",
@@ -351,10 +351,23 @@ fn named_key(vk: u16) -> Option<&'static str> {
         VK_LAUNCH_APP1 => "App1",
         VK_LAUNCH_APP2 => "App2",
 
-        // 0xFF isn't a real assigned VK — Windows uses it as a placeholder. On
-        // many laptops the Fn key surfaces here; label it rather than showing a
-        // raw hex code. (Injected events can also use 0xFF, a rare false match.)
-        0xFF => "Fn",
+        // 0xFF isn't a real assigned VK — Windows uses it as a placeholder. Many
+        // laptop "hardware feature" keys (and the Fn key itself) surface here,
+        // distinguishable only by scan code: map the ones we know, else "Fn".
+        // (Injected events can also use 0xFF, a rare false match.)
+        0xFF => fn_scancode_label(scan).unwrap_or("Fn"),
+        _ => return None,
+    })
+}
+
+/// Friendly label for a "hardware feature" key that reaches the hook as the
+/// unassigned VK 0xFF, keyed by its scan code. These vary by laptop vendor/model;
+/// the ones here are confirmed on a Lenovo ThinkPad T14 Gen 6. To discover the
+/// scan code of an unlabeled special key on other hardware, run
+/// `cargo run --example input_probe` and press it.
+fn fn_scancode_label(scan: u32) -> Option<&'static str> {
+    Some(match scan {
+        0x63 => "Mic", // microphone mute (Fn+F4 on ThinkPad)
         _ => return None,
     })
 }
@@ -533,8 +546,12 @@ mod tests {
     #[test]
     fn fn_key_is_labeled() {
         let m = Modifiers::default();
+        // Unknown scan code under the 0xFF placeholder falls back to "Fn".
         assert_eq!(vk_to_label(0xFF, 0, m, false), "Fn");
         assert_eq!(combo_label(0xFF, 0, m, false, false), "Fn");
+        // A known hardware-feature scan code is named (mic mute = 0x63 on ThinkPad).
+        assert_eq!(vk_to_label(0xFF, 0x63, m, false), "Mic");
+        assert_eq!(combo_label(0xFF, 0x63, m, false, false), "Mic");
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! `EventLoopProxy` is how the logic thread injects keystrokes into the loop —
 //! so the proxy plays the role of the README's "RenderCommand channel".
 
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
@@ -136,6 +137,9 @@ fn logic_loop(
     proxy: EventLoopProxy<RenderCommand>,
     labels: Arc<LabelOptions>,
 ) {
+    // Tracks which keys are physically held, to drop OS auto-repeat (see
+    // `is_autorepeat`). Cleared keys never accumulate (every down has an up).
+    let mut down_keys: HashSet<u32> = HashSet::new();
     loop {
         select! {
             recv(shutdown_rx) -> _ => break,
@@ -144,6 +148,17 @@ fn logic_loop(
                     Ok(e) => e,
                     Err(_) => break, // hook channel closed
                 };
+                log::debug!(
+                    "event vk={:#04X} down={} label={:?}",
+                    event.vk_code, event.is_down, event.result_label
+                );
+                // A held key fires WM_KEYDOWN repeatedly at the typematic rate;
+                // forward only the first down (and the eventual up) so the overlay
+                // shows one steady keycap instead of a flickering flood.
+                if is_autorepeat(&mut down_keys, event.vk_code, event.is_down) {
+                    log::debug!("  dropped (auto-repeat) vk={:#04X}", event.vk_code);
+                    continue;
+                }
                 let command = {
                     // Hold the read lock only for the filter decision, not the
                     // proxy send below — keeps the write side (live reload)
@@ -207,6 +222,19 @@ fn to_command(
     }
 }
 
+/// Track per-key down/up state and report whether a key-down is an OS auto-repeat
+/// — a down for a key already held with no intervening up — which should be
+/// dropped. A key-up always returns false and clears the held state.
+fn is_autorepeat(down_keys: &mut HashSet<u32>, vk: u32, is_down: bool) -> bool {
+    if is_down {
+        // `insert` returns false if the key was already present → auto-repeat.
+        !down_keys.insert(vk)
+    } else {
+        down_keys.remove(&vk);
+        false
+    }
+}
+
 /// True if `vk` is itself a modifier key (Ctrl/Shift/Alt/Win, any side).
 fn is_modifier_vk(vk: u32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -224,4 +252,27 @@ fn is_modifier_vk(vk: u32) -> bool {
         VK_RWIN,
     ];
     MODS.iter().any(|&m| m as u32 == vk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autorepeat_dropped_until_release() {
+        let mut down = HashSet::new();
+        assert!(!is_autorepeat(&mut down, 0x41, true)); // first down -> keep
+        assert!(is_autorepeat(&mut down, 0x41, true)); // held repeat -> drop
+        assert!(is_autorepeat(&mut down, 0x41, true)); // held repeat -> drop
+        assert!(!is_autorepeat(&mut down, 0x41, false)); // up -> keep, clears state
+        assert!(!is_autorepeat(&mut down, 0x41, true)); // fresh press -> keep
+    }
+
+    #[test]
+    fn autorepeat_is_per_key() {
+        let mut down = HashSet::new();
+        assert!(!is_autorepeat(&mut down, 0x41, true)); // A down
+        assert!(!is_autorepeat(&mut down, 0x42, true)); // B down (different key) -> keep
+        assert!(is_autorepeat(&mut down, 0x41, true)); // A still held -> drop
+    }
 }
