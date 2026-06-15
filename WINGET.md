@@ -1,21 +1,24 @@
 # Publishing to winget
 
 This documents how to list KeyCast in the **Windows Package Manager** (`winget
-install Yeferson.KeyCast`). The manifests in [`winget/`](winget/) are ready; they are
-**not submitted yet** because winget has hard prerequisites KeyCast doesn't meet
-while the repo is private.
+install Yeferson.KeyCast`).
 
-## Prerequisites (blockers today)
+> **Status:** v0.3.0 **submitted** — the repo is public, the v0.3.0 installer is a
+> public release asset, and the manifests in [`winget/`](winget/) were submitted as
+> [microsoft/winget-pkgs#388083](https://github.com/microsoft/winget-pkgs/pull/388083)
+> (awaiting Microsoft's automated validation / review). Once merged,
+> `winget install Yeferson.KeyCast` works. The steps below are the recipe for this
+> and future versions.
 
-1. **A public download.** winget manifests point `InstallerUrl` at a publicly
-   reachable asset. That means the repo (or at least a **public GitHub Release** with
-   the installer attached) must be public. The repo is currently **private**, so this
-   is the gating step.
-2. **An installer with a stable URL + SHA-256.** Provided by `release.yml`
+## Prerequisites
+
+1. ✅ **A public download.** The repo is now public and the v0.3.0 installer is a
+   public GitHub Release asset, so `InstallerUrl` resolves anonymously.
+2. ✅ **An installer with a stable URL + SHA-256.** Provided by `release.yml`
    (`keycast-<version>-setup.exe` + `checksums.txt`).
-3. **Strongly recommended: a signed installer.** winget validation and reviewers
-   prefer signed installers; unsigned ones face more friction. See
-   [SIGNING.md](SIGNING.md).
+3. **Recommended (not required): a signed installer.** winget accepts unsigned
+   installers, but signed ones face less friction and avoid the SmartScreen
+   "unknown publisher" warning for users. See [SIGNING.md](SIGNING.md).
 
 ## One-time / per-release steps
 
