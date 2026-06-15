@@ -6,7 +6,48 @@ Signing**, but the signing steps are *skipped* until you provision an account an
 add the secrets below. Nothing breaks while unsigned — releases just go out with
 SHA-256 checksums instead.
 
-## Why (and the honest caveat)
+## Reality check (2026) — read before spending money
+
+- **No certificate clears SmartScreen instantly anymore.** As of August 2024
+  Microsoft removed EV code-signing's special treatment; **IV, OV, and EV are now
+  treated equally** by SmartScreen (Microsoft Learn, *SmartScreen reputation for
+  Windows app developers*, 2026‑05‑04). A freshly-signed, low-prevalence binary
+  **still warns** on first downloads until reputation accumulates. The only way to
+  avoid the warning entirely is the **Microsoft Store** (Microsoft re-signs Store
+  apps).
+- So signing now buys you exactly one thing: your **verified publisher name** shows
+  instead of "Unknown publisher", and reputation starts accumulating across versions
+  (if you keep the same identity). For a hobby/OSS app that's a *modest* benefit —
+  weigh it against the yearly cost.
+- **Don't pay for EV** — its only advantage (instant SmartScreen) is gone, and it's
+  organization-oriented and pricey. (EV is still only needed for kernel-mode drivers,
+  which this app is not.)
+
+## If you're an individual outside US/CA/EU/UK (e.g. Latin America)
+
+**Azure Trusted Signing is not available to you** (US/Canada/EU/UK identities only;
+individual onboarding was paused in 2025). And **OV certs are organization-only** —
+as a *persona natural* you need an **IV (Individual Validation)** certificate. Since
+June 2023 the key must live on an HSM/token or a **cloud signing service** (a USB
+token can't be used on a GitHub-hosted runner), so for CI you need cloud signing.
+
+Realistic options (verify current prices/region acceptance at checkout):
+
+| Option | ~Cost/yr | CI signing | Notes |
+|--------|---------|-----------|-------|
+| **SSL.com IV + eSigner** | ~$300 (IV $129 + eSigner ~$180) | ✅ official GitHub Action `SSLcom/esigner-codesign` | Individual-eligible, sells globally. The clean CI path. Secrets: `ES_USERNAME`, `ES_PASSWORD`, `CREDENTIAL_ID`, `ES_TOTP_SECRET`. |
+| **Certum Open Source** | ~$50–69 | ⚠️ no official Action; SimplySign is GUI + TOTP → self-hosted runner or local/manual signing | Cheapest; individual; worldwide. **Requires proving an open-source project** (this repo qualifies). |
+| Microsoft Store | store fee | n/a | The only route with **zero** SmartScreen warnings (MS re-signs). Orthogonal to a cert. |
+
+> **release.yml is currently wired for Azure Trusted Signing** (the `dotnet sign`
+> step). If you go with SSL.com or Certum, that signing step must be swapped for the
+> provider's (e.g. the `SSLcom/esigner-codesign` action). Ask and it gets adapted.
+
+**Decision (2026-06-15):** deferred — staying unsigned for now (modest benefit vs
+cost; SmartScreen warns either way at first). Checksums + a public reproducible-build
+repo are the free trust signals in the meantime.
+
+## Why (Azure Trusted Signing path — if you ever qualify)
 
 KeyCast installs a global keyboard hook — the same Win32 API keyloggers use — so an
 *unknown publisher* binary is the worst case for SmartScreen and antivirus trust. A
