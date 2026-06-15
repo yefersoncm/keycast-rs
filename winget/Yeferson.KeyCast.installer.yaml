@@ -1,7 +1,6 @@
-# Installer manifest — see WINGET.md.
-# Before submitting: set InstallerUrl to the PUBLIC release asset and fill
-# InstallerSha256 (from target/dist/checksums.txt or `wingetcreate`/`komac`, which
-# can generate/update this file automatically).
+# Installer manifest — see WINGET.md. InstallerUrl points at the public v0.3.0
+# release asset; InstallerSha256 is the published installer's hash (checksums.txt).
+# For future versions, `wingetcreate update` refreshes the URL + hash automatically.
 PackageIdentifier: Yeferson.KeyCast
 PackageVersion: 0.3.0
 InstallerType: inno
@@ -17,6 +16,6 @@ ReleaseDate: 2026-06-14
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/yefersoncm/keycast-rs/releases/download/v0.3.0/keycast-0.3.0-setup.exe
-    InstallerSha256: REPLACE_WITH_SETUP_EXE_SHA256
+    InstallerSha256: 31273097E9B3D29E49A9EA957F71AA529D4C2AD732ED3B5C4576788EB9D11C32
 ManifestType: installer
 ManifestVersion: 1.6.0
