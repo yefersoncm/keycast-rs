@@ -308,7 +308,14 @@ pub fn scrub(message: &str) -> String {
         .collect();
 
     let mut out = cleaned.join(" ");
-    out.truncate(300);
+    const MAX_LEN: usize = 300;
+    if out.len() > MAX_LEN {
+        let mut end = MAX_LEN;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
     out
 }
 
@@ -448,6 +455,23 @@ mod tests {
     #[test]
     fn scrub_keeps_short_safe_text() {
         assert_eq!(scrub("index out of bounds"), "index out of bounds");
+    }
+
+    #[test]
+    fn scrub_truncates_on_utf8_char_boundary() {
+        // 299 ASCII bytes + 2-byte 'é' puts byte 300 strictly inside 'é'.
+        let input = format!("{}é", "a".repeat(299));
+        let out = scrub(&input);
+        assert_eq!(out, "a".repeat(299));
+        assert!(out.len() <= 300);
+
+        // 1 ASCII byte + 75 4-byte emoji (301 bytes) puts byte 300 inside the
+        // 75th emoji, so truncation must stop after 74 emoji (297 bytes).
+        let emojis = format!("a{}", "🦀".repeat(75));
+        let expected = format!("a{}", "🦀".repeat(74));
+        let out = scrub(&emojis);
+        assert_eq!(out, expected);
+        assert_eq!(out.len(), 297);
     }
 
     #[test]
