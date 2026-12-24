@@ -23,6 +23,7 @@ pub struct HookEvent {
 
     /// Hardware scan code. The discriminator for keys that share the unassigned
     /// `VK 0xFF` placeholder (laptop hardware-feature keys like mic-mute).
+    #[allow(dead_code)] // no longer logged; still set by the hook for future use
     pub scan_code: u32,
 
     /// Label in "result" mode: the character the keys produced, with Shift/AltGr

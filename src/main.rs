@@ -50,7 +50,13 @@ fn main() -> Result<()> {
     // Load configuration from %APPDATA%\KeyCast\config.toml (or defaults)
     let mut config = config::Config::load_or_default()?;
     apply_cli_overrides(&mut config, std::env::args());
-    log::debug!("Loaded config: {:?}", config);
+    log::debug!(
+        "Loaded config: filter_mode={:?} app_blocklist={} title_blocklist={} app_rules={}",
+        config.filter.mode,
+        config.filter.app_blocklist.len(),
+        config.filter.window_title_blocklist.len(),
+        config.filter.app_rules.len(),
+    );
 
     // Optional, privacy-first telemetry. The sink is a hard no-op unless the
     // user has explicitly opted in (off by default). We still install the panic

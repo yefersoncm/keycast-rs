@@ -162,15 +162,12 @@ fn logic_loop(
                     Ok(e) => e,
                     Err(_) => break, // hook channel closed
                 };
-                log::debug!(
-                    "event vk={:#04X} scan={:#04X} down={} label={:?}",
-                    event.vk_code, event.scan_code, event.is_down, event.result_label
-                );
+                log::trace!("hook event down={}", event.is_down);
                 // A held key fires WM_KEYDOWN repeatedly at the typematic rate;
                 // forward only the first down (and the eventual up) so the overlay
                 // shows one steady keycap instead of a flickering flood.
                 if is_autorepeat(&mut down_keys, event.vk_code, event.is_down) {
-                    log::debug!("  dropped (auto-repeat) vk={:#04X}", event.vk_code);
+                    log::trace!("  dropped (auto-repeat)");
                     continue;
                 }
                 let command = {
@@ -221,7 +218,7 @@ fn to_command(
         if !filter.allows(&event) {
             return None;
         }
-        log::debug!("key down -> overlay: {:?}", text);
+        log::trace!("key down -> overlay");
         Some(RenderCommand::KeyDown {
             vk_code: event.vk_code,
             text,
