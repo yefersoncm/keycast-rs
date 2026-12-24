@@ -192,7 +192,9 @@ impl SettingsApp {
                     .on_hover_text(dir.display().to_string())
                     .clicked()
                 {
-                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    let _ = std::process::Command::new(explorer_path())
+                        .arg(&dir)
+                        .spawn();
                 }
             });
         }
@@ -673,15 +675,11 @@ fn filter_label(mode: FilterMode) -> &'static str {
     }
 }
 
-/// Color picker bound to a `[u8; 4]` straight RGBA tuple in the config. egui
-/// uses its own `Color32` type so we bridge in both directions per frame.
+/// Color picker bound to a `[u8; 4]` straight RGBA tuple in the config.
 fn theme_color(ui: &mut egui::Ui, label: &str, rgba: &mut [u8; 4]) {
-    let mut c = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
     ui.horizontal(|ui| {
         ui.label(label);
-        if ui.color_edit_button_srgba(&mut c).changed() {
-            *rgba = [c.r(), c.g(), c.b(), c.a()];
-        }
+        ui.color_edit_button_srgba_unmultiplied(rgba);
     });
 }
 
@@ -731,12 +729,30 @@ fn string_list_editor(ui: &mut egui::Ui, list: &mut Vec<String>, hint: &str) {
     ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
 }
 
+/// Full path to Windows Explorer (`%SystemRoot%\explorer.exe`), resolved via
+/// `GetSystemWindowsDirectoryW` instead of the user-mutable `WINDIR` env var,
+/// falling back to `C:\Windows` if the call fails.
+fn explorer_path() -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let windir = if len > 0 && len < buf.len() {
+        std::ffi::OsString::from_wide(&buf[..len])
+    } else {
+        std::ffi::OsString::from(r"C:\Windows")
+    };
+    std::path::PathBuf::from(windir).join("explorer.exe")
+}
+
 /// Reveal the telemetry data folder in Explorer so the user can inspect or copy
 /// the local `telemetry.jsonl`. Best-effort; silently ignored if it can't open.
 fn open_data_folder() {
     if let Some(path) = crate::telemetry::log_path() {
         if let Some(dir) = path.parent() {
-            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            let _ = std::process::Command::new(explorer_path()).arg(dir).spawn();
         }
     }
 }
@@ -828,4 +844,16 @@ fn grid_picker(ui: &mut egui::Ui, cell: &mut u8) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_path_is_absolute_and_ends_with_explorer() {
+        let p = explorer_path();
+        assert!(p.is_absolute(), "{p:?}");
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("explorer.exe"));
+    }
 }
