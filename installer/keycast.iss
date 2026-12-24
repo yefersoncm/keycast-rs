@@ -16,6 +16,7 @@
 [Setup]
 ; Keep this AppId STABLE across versions so upgrades replace in place.
 AppId={{B7A3F1C2-9D4E-4A6B-8C5F-2E1D0A9B8C7D}
+AppMutex=Local\KeyCast.Overlay.SingleInstance.v1
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
@@ -66,6 +67,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 ; quoted-path format as the in-app Settings → General toggle, so the two stay in
 ; sync; removed on uninstall.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "KeyCast"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: startup
+; Always remove the Run entry on uninstall, even if the "startup" task was not
+; checked during install (the user may have enabled it later from Settings).
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "KeyCast"; Flags: dontcreatekey uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
