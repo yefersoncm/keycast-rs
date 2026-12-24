@@ -288,12 +288,25 @@ fn is_hotkey_worthy(event: &HookEvent) -> bool {
         return true;
     }
 
+    // Synthetic observer events (brightness / power-mode) never carry modifiers
+    // or produce text; keep them visible in Hotkeys mode.
+    if event.vk_code == crate::brightness::VK_BRIGHTNESS
+        || event.vk_code == crate::power_mode::VK_POWER_MODE
+    {
+        return true;
+    }
+
+    // Hardware-feature placeholder VK (Fn, Mic mute, etc.).
+    if event.vk_code == 0xFF {
+        return true;
+    }
+
     // Function keys
     if (VK_F1 as u32..=VK_F24 as u32).contains(&event.vk_code) {
         return true;
     }
 
-    // Navigation and editing keys that aren't text input
+    // Navigation, editing, media, browser, and launcher keys that aren't text input
     let special_keys: &[u16] = &[
         VK_ESCAPE,
         VK_TAB,
@@ -315,6 +328,24 @@ fn is_hotkey_worthy(event: &HookEvent) -> bool {
         VK_PAUSE,
         VK_CAPITAL,
         VK_NUMLOCK,
+        VK_VOLUME_MUTE,
+        VK_VOLUME_DOWN,
+        VK_VOLUME_UP,
+        VK_MEDIA_PLAY_PAUSE,
+        VK_MEDIA_STOP,
+        VK_MEDIA_NEXT_TRACK,
+        VK_MEDIA_PREV_TRACK,
+        VK_BROWSER_BACK,
+        VK_BROWSER_FORWARD,
+        VK_BROWSER_REFRESH,
+        VK_BROWSER_STOP,
+        VK_BROWSER_SEARCH,
+        VK_BROWSER_FAVORITES,
+        VK_BROWSER_HOME,
+        VK_LAUNCH_MAIL,
+        VK_LAUNCH_MEDIA_SELECT,
+        VK_LAUNCH_APP1,
+        VK_LAUNCH_APP2,
     ];
 
     special_keys.iter().any(|&k| k as u32 == event.vk_code)
@@ -413,5 +444,55 @@ mod tests {
         );
         assert_eq!(f.app_rules.len(), 2, "empty-app rule must be dropped");
         assert_eq!(f.smart_action(Some("game.exe")), SmartAction::Show);
+    }
+
+    fn key_event(vk_code: u32) -> HookEvent {
+        HookEvent {
+            vk_code,
+            scan_code: 0,
+            result_label: String::new(),
+            combo_label: String::new(),
+            is_down: true,
+            modifiers: crate::events::Modifiers::default(),
+            timestamp: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn hotkey_worthy_includes_media_browser_launch_fn_and_synthetic_keys() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        let allowed = [
+            VK_VOLUME_MUTE as u32,
+            VK_VOLUME_DOWN as u32,
+            VK_VOLUME_UP as u32,
+            VK_MEDIA_PLAY_PAUSE as u32,
+            VK_MEDIA_STOP as u32,
+            VK_MEDIA_NEXT_TRACK as u32,
+            VK_MEDIA_PREV_TRACK as u32,
+            VK_BROWSER_BACK as u32,
+            VK_BROWSER_FORWARD as u32,
+            VK_BROWSER_REFRESH as u32,
+            VK_BROWSER_STOP as u32,
+            VK_BROWSER_SEARCH as u32,
+            VK_BROWSER_FAVORITES as u32,
+            VK_BROWSER_HOME as u32,
+            VK_LAUNCH_MAIL as u32,
+            VK_LAUNCH_MEDIA_SELECT as u32,
+            VK_LAUNCH_APP1 as u32,
+            VK_LAUNCH_APP2 as u32,
+            0xFF,
+            crate::brightness::VK_BRIGHTNESS,
+            crate::power_mode::VK_POWER_MODE,
+        ];
+        for vk in allowed {
+            assert!(
+                is_hotkey_worthy(&key_event(vk)),
+                "vk {vk:#X} should be allowed in Hotkeys mode"
+            );
+        }
+
+        // Plain letter without modifiers must remain hidden.
+        assert!(!is_hotkey_worthy(&key_event(0x41)));
     }
 }

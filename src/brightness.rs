@@ -18,7 +18,7 @@ use crate::events::{HookEvent, Modifiers};
 /// Sentinel virtual-key for synthetic brightness events. Outside the real VK
 /// range (0..=0xFF) so it never collides with a physical key, while still letting
 /// the overlay match each KeyDown to its KeyUp.
-const VK_BRIGHTNESS: u32 = 0xF000_0001;
+pub const VK_BRIGHTNESS: u32 = 0xF000_0001;
 
 /// The WMI event class we listen on. The struct name is the WMI class name; field
 /// names map from PascalCase. `Brightness` is the new level (0–100).

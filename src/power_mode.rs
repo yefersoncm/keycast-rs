@@ -16,8 +16,7 @@ use std::time::Instant;
 use crate::events::{HookEvent, Modifiers};
 
 /// Sentinel VK for synthetic power-mode events (outside the real VK range).
-#[allow(dead_code)]
-const VK_POWER_MODE: u32 = 0xF000_0002;
+pub const VK_POWER_MODE: u32 = 0xF000_0002;
 
 /// The OS callback can't capture, so the sender lives in a static (like the hook).
 static TX: OnceLock<Sender<HookEvent>> = OnceLock::new();
