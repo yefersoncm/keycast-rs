@@ -4,23 +4,33 @@ A keystroke visualizer for Windows, built in Rust. Born out of frustration with
 existing tools that don't allow free-position overlay across multiple monitors
 and lack proper privacy filtering for screen recordings.
 
+<p align="center">
+  <img src="docs/images/keyboard-mode.png" width="720" alt="KeyCast-rs on-screen keyboard showing Ctrl+Shift+T held" /><br />
+  <em>On-screen keyboard mode showing <code>Ctrl+Shift+T</code> held, with the combo banner above.</em>
+</p>
+
 ## Status
 
 🚧 **Active development.** Hitos 1–10 complete (through polish, distribution, CI /
-release automation, and special-key precision). A system-wide keyboard hook feeds a transparent, click-through overlay
-that shows the keys you press as fading keycaps, positionable anywhere across
+release automation, and special-key precision), plus a full **on-screen keyboard
+mode** modeled after the Logitech MX Keys Mini with simultaneous held-key
+lighting, selectable legends, and live Logitech HID++ 2.0 integration (battery,
+Easy-Switch channel, fn lock, and diverted top-row keys). A system-wide keyboard
+hook feeds a transparent, click-through overlay that shows the keys you press as
+either fading keycaps or a live on-screen keyboard, positionable anywhere across
 multiple monitors, with seven visual styles, Smart per-app privacy, optional
 start-with-Windows, and a portable mode.
-The tray icon offers a privacy pause + clean quit + Ajustes…, and the egui
-settings window autosaves to `config.toml` with **live-apply** for nearly
-every setting — colors, geometry, animation, fade durations, modifier
-coalescing, persistent-keys mode, position/grid/monitor, font size, drag
-toggle, and the privacy blocklists. Global hotkeys instantly pause/resume
-(`Ctrl+Alt+P`) and clear the overlay (`Ctrl+Alt+C`). The overlay also
-relocates itself if its monitor gets unplugged. Labels are layout-aware
-(correct symbols, case, and AltGr on non-US keyboards), include media keys
-(Vol±, Mute, Play/Pause, etc.) and keys reflect their physical
-press/release state. See [Roadmap](#roadmap).
+The tray icon offers a privacy pause, one-click switching between loose keycaps
+and the on-screen keyboard, clean quit, and Ajustes…, and the egui settings
+window autosaves to `config.toml` with **live-apply** for nearly every setting
+— colors, geometry, animation, fade durations, modifier coalescing,
+persistent-keys mode, position/grid/monitor, font size, drag toggle, and the
+privacy blocklists. Global hotkeys instantly pause/resume (`Ctrl+Alt+P`), clear
+the overlay (`Ctrl+Alt+C`), edit position (`Ctrl+Alt+E`), and switch display
+modes (`Ctrl+Alt+K`). The overlay also relocates itself if its monitor gets
+unplugged. Labels are layout-aware (correct symbols, case, and AltGr on non-US
+keyboards), include media keys (Vol±, Mute, Play/Pause, etc.) and keys reflect
+their physical press/release state. See [Roadmap](#roadmap).
 
 ## Why another keystroke visualizer?
 
@@ -36,23 +46,187 @@ KeyCast-rs aims to be: native, fast, free, open source, with **pixel-exact
 positioning** across **any monitor** and **smart privacy filtering** (auto-hide
 in password managers and terminals).
 
+## Display modes
+
+KeyCast-rs supports two display modes:
+
+- **Loose keycaps** ("Teclas sueltas", `display_mode = "keys"`): the classic
+  fading keycaps that appear as you type and drift away on release.
+
+<p align="center">
+  <img src="docs/images/keys-mode.png" width="480" alt="Loose keycaps mode showing h o l a and Ctrl+Shift+T" /><br />
+  <em>Loose keycaps mode: individual keystrokes followed by <code>Ctrl+Shift+T</code>.</em>
+</p>
+
+- **On-screen keyboard** ("Teclado", `display_mode = "keyboard"`): a faithful
+  drawing of a Logitech **MX Keys Mini** (US English, compact 75% layout,
+  `keyboard_layout = "compact-us"`) where every held key lights up at the same
+  time, with a banner above it showing the last key or chord (e.g.
+  `Ctrl+Shift+T`). Released keys fade out in ~120 ms.
+
+<p align="center">
+  <img src="docs/images/keyboard-mode.png" width="680" alt="On-screen keyboard mode with Ctrl, Shift and T lit" /><br />
+  <em>On-screen keyboard mode with <code>ctrl</code>, <code>shift</code>, and <code>T</code> illuminated simultaneously.</em>
+</p>
+
+You can switch between the two modes at any time — the tray checkmarks stay in
+sync whichever way the mode was changed:
+
+- **Tray menu** (right-click the KeyCast icon): choose between **Teclas
+  sueltas** and **Teclado** (exactly one is checked). Picking one applies it
+  immediately and saves it to `config.toml`.
+- **Global hotkey**: `toggle_display_mode` (default `Ctrl+Alt+K`) toggles
+  between modes and saves the choice. Editable in *Ajustes → Atajos* (field
+  **Teclas sueltas / Teclado**; hotkey changes require a restart, like the other
+  hotkeys).
+- **Settings window**: selectable in *Ajustes → Apariencia* (**Mostrar: Teclas
+  sueltas / Teclado**).
+
+<p align="center">
+  <img src="docs/images/tray-menu.png" width="210" alt="KeyCast system tray menu" /><br />
+  <em>System tray menu with quick toggles for visibility and display mode.</em>
+</p>
+
+### Keyboard mode (Logitech MX Keys Mini)
+
+#### Top bar and legends
+
+The raised top bar mirrors the physical keyboard: the `logi` wordmark sits in
+the middle, three icons on the left switch the key legends, and the battery, a
+minimize button, and a close (`X`) button sit on the right. Every clickable icon
+shows a hand pointer on hover.
+
+Three legend sets are available (`keyboard_legends`):
+
+- **`real`** (default, labelled **Logitech** in the UI with a `G` icon): drawn
+  as printed on the physical keycaps, showing both Mac and Windows legends.
+- **`windows`**: `ctrl`, Windows logo, and `alt`.
+- **`mac`**: `control`, `option`, `command`, `delete`, and `return`.
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/images/legends-logitech.png" width="240" alt="Logitech dual legends as printed" /><br />
+      <em>Logitech (as printed)</em>
+    </td>
+    <td align="center">
+      <img src="docs/images/legends-windows.png" width="240" alt="Windows legends" /><br />
+      <em>Windows</em>
+    </td>
+    <td align="center">
+      <img src="docs/images/legends-mac.png" width="240" alt="Mac legends" /><br />
+      <em>Mac</em>
+    </td>
+  </tr>
+</table>
+
+The entire top row (`esc`, `F1`–`F12`, `ins`, `del`) is rendered from vector
+(SVG) icons traced from the real keyboard (`assets/keyboard/mx-keys-mini/*.svg`).
+
+#### Lit keys, combo banner, and Caps Lock LED
+
+Every held key illuminates at the same time and fades out in ~120 ms once
+released. When `keyboard_show_combo` is enabled, a banner above the keyboard
+shows the latest key or chord (e.g. `Ctrl+Shift+T`). The `caps lock` key carries
+a green LED dot kept in sync with the real Caps Lock state.
+
+#### Battery and Easy-Switch channel
+
+Battery charge and the active Easy-Switch channel are read directly from the
+keyboard over Logitech **HID++ 2.0**, through the Logi Bolt receiver (a direct
+Bluetooth connection is implemented too, but not yet tested). The battery icon is drawn without a number by default —
+**click it to show the percentage for 5 seconds** (click again to hide it). The
+active Easy-Switch channel (`1`, `2`, or `3`) lights a green LED on
+`F1`/`F2`/`F3`, matching the physical keyboard. KeyCast talks to the keyboard
+itself, so it does not rely on Logi Options+ and runs alongside it, and it tells
+the keyboard apart from a Logitech mouse paired to the same receiver.
+
+<p align="center">
+  <img src="docs/images/battery-percent.png" width="240" alt="Top-right bar showing 95% next to the battery icon, minimize and close" /><br />
+  <em>Clicking the battery icon reveals the charge percentage for 5 seconds.</em>
+</p>
+
+#### `fn` key and `fn` lock
+
+The MX Keys Mini never reports the `fn` key itself to the computer (checked over
+HID++: its control has no divert or report capability), so KeyCast **deduces**
+`fn` from keys that only `fn` can produce:
+
+- `fn` + arrows send `Home`, `End`, `PgUp`, and `PgDn` (for example, pressing
+  `End` lights `fn` + `→` with the banner `End`).
+- `Insert` lights `fn`.
+- `F1`–`F12` vs. media/special functions are interpreted according to the
+  keyboard's **fn lock** state, read over HID++ (feature `0x40A3`).
+- Top-row keys diverted by Logi Options+ (dictation, emoji, screenshot, mic
+  mute, media) are read as HID++ events.
+- **Limitation**: pressing `fn` alone shows nothing.
+
+When **fn lock** is on (`F1`–`F12` act as standard F-keys), the padlock printed
+on the `esc` key glows green. Toggling it with `fn`+`esc` on the keyboard shows
+the banner `F-Keys` or `Media Keys`, just like Logi Options+ does.
+
+<p align="center">
+  <img src="docs/images/fn-arrow.png" width="620" alt="End pressed lighting fn and right arrow with banner End" /><br />
+  <em>Pressing <code>fn</code>+<code>→</code> (<code>End</code>) lights both <code>fn</code> and <code>→</code>.</em>
+</p>
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/images/fn-lock.png" width="560" alt="fn lock just turned on: green padlock on esc and banner F-Keys" /><br />
+      <em>Right after <code>fn</code>+<code>esc</code>: the banner says <code>F-Keys</code> and the padlock on <code>esc</code> glows green.</em>
+    </td>
+    <td align="center">
+      <img src="docs/images/fn-lock-esc.png" width="182" alt="Close-up of the esc key with its padlock glowing green" /><br />
+      <em>Close-up: the padlock stays green while fn lock is on.</em>
+    </td>
+  </tr>
+</table>
+
+#### Move and resize
+
+Drag the keyboard anywhere across monitors. To resize it, drag the bottom-right
+corner from `0.5×` to `4×` (`keyboard_scale`, saved to `config.toml` with two
+decimals). The corner shows a soft glowing border only while the mouse is over
+it or while resizing.
+
+<p align="center">
+  <img src="docs/images/resize-glow.png" width="220" alt="Bottom-right corner showing the resize hover glow" /><br />
+  <em>The bottom-right resize corner glows softly on hover.</em>
+</p>
+
+#### Minimize and close
+
+Clicking the **minimize** dash on the top right folds the keyboard down to its
+top bar (click again to unfold). Clicking **`X`** quits KeyCast cleanly, the
+same as **Salir** in the tray menu.
+
 ## Planned features
 
 - ✅ System-wide low-level keyboard hook
 - ✅ Transparent click-through overlay window (per-pixel alpha, always on top)
 - ✅ Keystrokes shown as keycaps that fade out
+- ✅ On-screen keyboard mode: faithful Logitech MX Keys Mini layout with
+  simultaneous held-key lighting, combo banner, SVG top-row icons, selectable
+  legends, Caps Lock LED, drag/resize/minimize, and close
+- ✅ Keyboard battery percentage (on click) and Easy-Switch channel LEDs read
+  directly over Logitech HID++ 2.0
+- ✅ `fn` key deduction, `fn` lock indicator + banner, and HID++ diverted
+  top-row keys
+- ✅ Instant display-mode switching from the system tray (`Teclas sueltas` /
+  `Teclado`) and global hotkey (`Ctrl+Alt+K`)
 - ✅ Layout-aware labels: real symbols, upper/lowercase, and AltGr (e.g. `~`, `{`, `ñ`)
 - ✅ Press/release state — a held key stays lit until released, then fades
 - ✅ Configurable behavior: result vs. combination labels, lone-modifier display,
   rapid-tap counter (`×N`), and max keys shown
 - ✅ Pixel-exact positioning: drag-to-position + a 3×3 grid of presets per monitor
 - ✅ Multi-monitor with virtual-coordinate handling (off-screen positions recovered)
-- ✅ System tray with quick toggles (pause keystrokes, clean quit, open settings)
+- ✅ System tray with quick toggles (pause keystrokes, display mode, clean quit, open settings)
 - ✅ Settings window (egui, macOS-style sidebar layout) with autosave + live-apply
 - ✅ Hot-plug aware: relocates if its monitor is disconnected at runtime
 - ✅ Customization: colors (theme), keycap geometry (radius/padding/gap),
   animation timings (fade in/out, rise), modifier coalescing, persistent keys
-- ✅ Global hotkeys: pause/resume + clear overlay (configurable)
+- ✅ Global hotkeys: pause/resume + clear overlay + edit position + display mode (configurable)
 - ✅ Media keys: friendly labels for Vol±, Mute, Play/Pause, Next/Prev,
   browser navigation, app launchers
 - ✅ Privacy: per-app (executable) and window-title blocklists — absolute gates
@@ -79,6 +253,12 @@ Three threads coordinated by `crossbeam-channel`:
    The settings window is a separate `--settings` process; it shares     │  eframe + egui  │
    state with the overlay through `config.toml` (no in-process channel).  └─────────────────┘
 ```
+
+Keyboard mode builds on four modules: `src/keyboard/` (layouts, key IDs, and
+`fn` deduction), `src/overlay/keyboard_renderer.rs` (draws the cached keyboard
+deck, lit keys, and top bar), `src/overlay/svg_icon.rs` (tiny SVG interpreter
+for the top-row faces), and `src/battery.rs` (background HID++ 2.0 thread for
+battery, Easy-Switch channel, `fn` lock, and diverted top-row keys).
 
 See `src/` for module layout. Each subdirectory has a `mod.rs` documenting its
 responsibility.
@@ -210,6 +390,11 @@ location is shown in *Settings → General*.
 | `drag_enabled` | `true` | Allow dragging the overlay to a custom spot (a grab handle is shown). Disable to lock it. |
 | `coalesce_modifiers` | `false` | When true, a press into a chord-in-progress replaces the existing keycap instead of stacking (Ctrl → Shift → S shows as one growing chip). |
 | `keep_until_pushed` | `false` | When true, keycaps never fade — they stay until `max_keys` pushes them off. Pair with `max_keys = 1` for a "last key only" demo mode. |
+| `display_mode` | `keys` | `keys` renders traditional loose keycaps; `keyboard` renders a full live on-screen keyboard that highlights held keys simultaneously (with a ~120 ms release fade). |
+| `keyboard_layout` | `compact-us` | On-screen keyboard layout when `display_mode = "keyboard"` (`compact-us` = compact 75% US layout of the Logitech MX Keys Mini). |
+| `keyboard_scale` | `1.0` | Scale factor (`0.5`–`4.0`, saved with two decimals) for the on-screen keyboard canvas; also changed by resizing from the bottom-right corner. |
+| `keyboard_show_combo` | `true` | Show the latest key/chord label (e.g. `Ctrl+Shift+T`) in a banner above the on-screen keyboard. |
+| `keyboard_legends` | `real` | `real` (as printed: Mac + Windows), `windows`, or `mac`; also chosen with the icons at the top left of the keyboard. |
 
 ### Geometry & animation — `[overlay]` (cont.)
 
@@ -256,6 +441,7 @@ string disables the binding. **Requires restart** to re-register.
 | `toggle_privacy` | `Ctrl+Alt+P` | Pauses/resumes the overlay. Stays in sync with the tray's *Mostrar teclas* checkbox. |
 | `clear_overlay` | `Ctrl+Alt+C` | Clears any keycaps currently on screen. |
 | `edit_position` | `Ctrl+Alt+E` | Enters one-shot "Edit position" mode: drag the overlay from anywhere, then it persists and exits (Esc cancels). |
+| `toggle_display_mode` | `Ctrl+Alt+K` | Switches between loose keycaps and the on-screen keyboard, and saves the choice. Stays in sync with the tray's *Teclas sueltas* / *Teclado* items. |
 
 ### Telemetry — `[telemetry]`
 
@@ -413,6 +599,21 @@ Each hito (milestone) leaves the project in a runnable state.
   - Raw Input (HID) for external keyboards was evaluated and **declined**: media /
     volume keys already arrive as virtual keys on essentially all keyboards, so a
     HID listener would mostly double-count them
+- [x] **On-screen keyboard mode** — Logitech MX Keys Mini compact 75% US layout:
+  - [x] Simultaneous held-key lighting (~120 ms release fade), combo banner, SVG
+    top-row icons, and live Caps Lock LED
+  - [x] Top-bar legend switcher (`real` as printed, `windows`, `mac`), minimize
+    to top bar, and close (`X`)
+  - [x] Mode switching via tray menu (*Teclas sueltas* / *Teclado*), global
+    hotkey (`Ctrl+Alt+K`), and Settings — all kept in sync
+  - [x] Logitech HID++ 2.0 integration (Logi Bolt receiver; direct Bluetooth
+    implemented but untested):
+    battery level (percentage on click for 5 s), Easy-Switch channel LEDs on
+    `F1`–`F3`, `fn` lock padlock + `F-Keys` / `Media Keys` banner, and diverted
+    top-row keys
+  - [x] `fn` key deduction from `fn`+arrows, `Insert`, and `fn` lock state
+  - [x] Free drag across monitors and bottom-right corner resize (`0.5×`–`4×`)
+    with hover glow
 
 ## License
 
