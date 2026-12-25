@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 100" data-dx="-0.7">
+<rect x="54.3" y="36" width="7.8" height="13" rx="3.9" fill="currentColor"/>
+<path d="M50.8 45.5 V47.5 A7.4 7.4 0 0 0 65.6 47.5 V45.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M58.2 55 V59.5 M53.8 59.5 H62.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M73.8 43.8 L82.2 51.2 M82.2 43.8 L73.8 51.2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+<text x="94.2" y="85.5" font-size="16.5" text-anchor="start" fill="currentColor">F9</text>
+</svg>

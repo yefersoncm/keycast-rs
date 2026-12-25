@@ -10,19 +10,22 @@
 //! `EventLoopProxy` is how the logic thread injects keystrokes into the loop —
 //! so the proxy plays the role of the README's "RenderCommand channel".
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use anyhow::Result;
 use crossbeam_channel::{select, unbounded, Receiver};
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
 use crate::config::{Config, LabelMode};
-use crate::events::{HookEvent, LabelOptions, Modifiers, RenderCommand};
+use crate::events::{key_id, HookEvent, KeyId, LabelOptions, Modifiers, RenderCommand};
 use crate::filter::Filter;
+use crate::overlay::MAX_HELD;
+use crate::telemetry::Telemetry;
 
-pub fn run(config: Config) -> Result<()> {
+pub fn run(config: Config, telemetry: Telemetry) -> Result<()> {
     log::info!("App coordinator starting");
 
     // Channel: hook thread -> logic thread.
@@ -66,6 +69,16 @@ pub fn run(config: Config) -> Result<()> {
     // feed render commands into the overlay.
     let event_loop = EventLoop::<RenderCommand>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    // The keyboard's HID++ reader wakes the overlay when what it reports
+    // changes (fn lock, keys Logi Options+ handles), so it shows up at once.
+    {
+        let waker = std::sync::Mutex::new(proxy.clone());
+        crate::battery::set_waker(move || {
+            if let Ok(p) = waker.lock() {
+                let _ = p.send_event(RenderCommand::Wake);
+            }
+        });
+    }
 
     // Debug aid (set KEYCAST_SELFTEST=1): feed a few keycaps straight into the
     // overlay via the proxy, bypassing the keyboard hook. Lets us verify the
@@ -78,15 +91,16 @@ pub fn run(config: Config) -> Result<()> {
             // Press each key, hold it briefly (visible "held" state), then release
             // it (fade-out) — exercising the full press/release path.
             for (vk_code, label) in [(0x41, "a"), (0x53, "Ctrl+S"), (0x1B, "Esc"), (0x26, "↑")] {
+                let id = key_id(vk_code, 0);
                 let _ = test_proxy.send_event(RenderCommand::KeyDown {
-                    vk_code,
+                    key_id: id,
                     text: label.to_string(),
                     timestamp: Instant::now(),
                     modifiers: Modifiers::default(),
                 });
                 std::thread::sleep(Duration::from_millis(450));
                 let _ = test_proxy.send_event(RenderCommand::KeyUp {
-                    vk_code,
+                    key_id: id,
                     timestamp: Instant::now(),
                 });
                 std::thread::sleep(Duration::from_millis(150));
@@ -110,6 +124,7 @@ pub fn run(config: Config) -> Result<()> {
     let label_opts = Arc::new(LabelOptions::new(
         config.overlay.label_mode,
         config.overlay.show_modifiers_alone,
+        config.overlay.display_mode,
     ));
     let logic_filter = filter.clone();
     let logic_labels = label_opts.clone();
@@ -128,6 +143,7 @@ pub fn run(config: Config) -> Result<()> {
         paused.clone(),
         filter,
         label_opts,
+        telemetry,
     )?;
 
     // Clean shutdown: stop the hook thread (posts WM_QUIT so it unhooks) and the
@@ -151,9 +167,10 @@ fn logic_loop(
     proxy: EventLoopProxy<RenderCommand>,
     labels: Arc<LabelOptions>,
 ) {
-    // Tracks which keys are physically held, to drop OS auto-repeat (see
-    // `is_autorepeat`). Cleared keys never accumulate (every down has an up).
-    let mut down_keys: HashSet<u32> = HashSet::new();
+    // Tracks which keys are physically held (keyed by normalized `KeyId` with
+    // press timestamp), to drop OS auto-repeat while recovering from missed
+    // KeyUps (see `is_autorepeat`).
+    let mut down_keys: HashMap<KeyId, Instant> = HashMap::new();
     loop {
         select! {
             recv(shutdown_rx) -> _ => break,
@@ -166,7 +183,13 @@ fn logic_loop(
                 // A held key fires WM_KEYDOWN repeatedly at the typematic rate;
                 // forward only the first down (and the eventual up) so the overlay
                 // shows one steady keycap instead of a flickering flood.
-                if is_autorepeat(&mut down_keys, event.vk_code, event.is_down) {
+                if is_autorepeat(
+                    &mut down_keys,
+                    event.vk_code,
+                    event.scan_code,
+                    event.is_down,
+                    event.timestamp,
+                ) {
                     log::trace!("  dropped (auto-repeat)");
                     continue;
                 }
@@ -180,7 +203,11 @@ fn logic_loop(
                     };
                     // Label options are read per event (cheap relaxed atomic
                     // loads) so settings-window edits apply without a restart.
-                    to_command(event, &f, labels.label_mode(), labels.show_modifiers_alone())
+                    // In Keyboard Mode, modifier keys must always reach the
+                    // overlay so physical L/R Shift/Ctrl/Alt/Win keys light up.
+                    let forward_modifiers =
+                        labels.show_modifiers_alone() || labels.is_keyboard_mode();
+                    to_command(event, &f, labels.label_mode(), forward_modifiers)
                 };
                 if let Some(command) = command {
                     if proxy.send_event(command).is_err() {
@@ -209,45 +236,73 @@ fn to_command(
         return None;
     }
 
-    let text = match label_mode {
-        LabelMode::Result => std::mem::take(&mut event.result_label),
-        LabelMode::Combination => std::mem::take(&mut event.combo_label),
-    };
+    let id = key_id(event.vk_code, event.scan_code);
 
     if event.is_down {
         if !filter.allows(&event) {
             return None;
         }
+        let text = match label_mode {
+            LabelMode::Result => std::mem::take(&mut event.result_label),
+            LabelMode::Combination => std::mem::take(&mut event.combo_label),
+        };
         log::trace!("key down -> overlay");
         Some(RenderCommand::KeyDown {
-            vk_code: event.vk_code,
+            key_id: id,
             text,
             timestamp: event.timestamp,
             modifiers: event.modifiers,
         })
     } else {
         Some(RenderCommand::KeyUp {
-            vk_code: event.vk_code,
+            key_id: id,
             timestamp: event.timestamp,
         })
     }
 }
 
-/// Track per-key down/up state and report whether a key-down is an OS auto-repeat
-/// — a down for a key already held with no intervening up — which should be
-/// dropped. A key-up always returns false and clears the held state.
-fn is_autorepeat(down_keys: &mut HashSet<u32>, vk: u32, is_down: bool) -> bool {
+/// Track per-key normalized [`KeyId`] down/up state and report whether a
+/// key-down is an OS auto-repeat — a down for a key already held with no
+/// intervening up — which should be dropped. A key-up always returns false and
+/// clears the held state.
+///
+/// Only the unassigned `VK 0xFF` placeholder incorporates the scan code (with
+/// the break bit `0x80` masked off) so hardware-feature keys don't collide,
+/// while regular VKs ignore scan-code mismatches on `KeyUp` (e.g. `SendInput`
+/// or drivers reporting `wScan = 0` or `scan | 0x80`). On each non-repeat
+/// `KeyDown`, entries older than [`MAX_HELD`] are pruned so orphaned presses
+/// (lost to Win+L, Ctrl+Alt+Del, UAC, or elevated windows) cannot stick or
+/// accumulate. A `KeyUp` of `0xFF` with masked scan `0` clears all `0xFF`
+/// entries as a safety net for drivers that drop the scan code on release.
+fn is_autorepeat(
+    down_keys: &mut HashMap<KeyId, Instant>,
+    vk: u32,
+    scan: u32,
+    is_down: bool,
+    now: Instant,
+) -> bool {
+    let key = key_id(vk, scan);
     if is_down {
-        // `insert` returns false if the key was already present → auto-repeat.
-        !down_keys.insert(vk)
+        if let Some(&pressed_at) = down_keys.get(&key) {
+            if now.saturating_duration_since(pressed_at) <= MAX_HELD {
+                return true;
+            }
+        }
+        down_keys.retain(|_, &mut t| now.saturating_duration_since(t) <= MAX_HELD);
+        down_keys.insert(key, now);
+        false
     } else {
-        down_keys.remove(&vk);
+        if vk == 0xFF && (scan & 0xFF7F) == 0 {
+            down_keys.retain(|&(k_vk, _), _| k_vk != 0xFF);
+        } else {
+            down_keys.remove(&key);
+        }
         false
     }
 }
 
 /// True if `vk` is itself a modifier key (Ctrl/Shift/Alt/Win, any side).
-fn is_modifier_vk(vk: u32) -> bool {
+pub(crate) fn is_modifier_vk(vk: u32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     const MODS: &[u16] = &[
         VK_SHIFT,
@@ -268,22 +323,255 @@ fn is_modifier_vk(vk: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn autorepeat_dropped_until_release() {
-        let mut down = HashSet::new();
-        assert!(!is_autorepeat(&mut down, 0x41, true)); // first down -> keep
-        assert!(is_autorepeat(&mut down, 0x41, true)); // held repeat -> drop
-        assert!(is_autorepeat(&mut down, 0x41, true)); // held repeat -> drop
-        assert!(!is_autorepeat(&mut down, 0x41, false)); // up -> keep, clears state
-        assert!(!is_autorepeat(&mut down, 0x41, true)); // fresh press -> keep
+        let mut down = HashMap::new();
+        let t = Instant::now();
+        assert!(!is_autorepeat(&mut down, 0x41, 0x1E, true, t)); // first down -> keep
+        assert!(is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            true,
+            t + Duration::from_millis(50)
+        )); // held repeat -> drop
+        assert!(is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            true,
+            t + Duration::from_millis(100)
+        )); // held repeat -> drop
+        assert!(!is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            false,
+            t + Duration::from_millis(150)
+        )); // up -> keep, clears state
+        assert!(!is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            true,
+            t + Duration::from_millis(200)
+        )); // fresh press -> keep
     }
 
     #[test]
     fn autorepeat_is_per_key() {
-        let mut down = HashSet::new();
-        assert!(!is_autorepeat(&mut down, 0x41, true)); // A down
-        assert!(!is_autorepeat(&mut down, 0x42, true)); // B down (different key) -> keep
-        assert!(is_autorepeat(&mut down, 0x41, true)); // A still held -> drop
+        let mut down = HashMap::new();
+        let t = Instant::now();
+        assert!(!is_autorepeat(&mut down, 0x41, 0x1E, true, t)); // A down
+        assert!(!is_autorepeat(&mut down, 0x42, 0x30, true, t)); // B down (different key) -> keep
+        assert!(is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            true,
+            t + Duration::from_millis(30)
+        )); // A still held -> drop
+    }
+
+    #[test]
+    fn stuck_key_without_keyup_expires_after_max_held() {
+        let mut down = HashMap::new();
+        let t = Instant::now();
+        assert!(!is_autorepeat(&mut down, 0x4C, 0x26, true, t)); // e.g. 'L' in Win+L
+                                                                 // Exactly at MAX_HELD is still treated as auto-repeat.
+        assert!(is_autorepeat(&mut down, 0x4C, 0x26, true, t + MAX_HELD));
+        // Past MAX_HELD with no KeyUp -> treated as a fresh press.
+        let fresh = t + MAX_HELD + Duration::from_millis(1);
+        assert!(!is_autorepeat(&mut down, 0x4C, 0x26, true, fresh));
+        // Immediate repeat of that fresh press is dropped again.
+        assert!(is_autorepeat(
+            &mut down,
+            0x4C,
+            0x26,
+            true,
+            fresh + Duration::from_millis(50)
+        ));
+    }
+
+    #[test]
+    fn same_vk_different_scancode_do_not_collide() {
+        let mut down = HashMap::new();
+        let t = Instant::now();
+        // Hardware-feature keys under unassigned VK 0xFF are distinguished by scan_code.
+        assert!(!is_autorepeat(&mut down, 0xFF, 0x63, true, t));
+        assert!(!is_autorepeat(&mut down, 0xFF, 0x64, true, t));
+        assert!(is_autorepeat(
+            &mut down,
+            0xFF,
+            0x63,
+            true,
+            t + Duration::from_millis(20)
+        ));
+        assert!(!is_autorepeat(
+            &mut down,
+            0xFF,
+            0x64,
+            false,
+            t + Duration::from_millis(40)
+        ));
+        // Releasing (0xFF, 0x64) must not clear (0xFF, 0x63).
+        assert!(is_autorepeat(
+            &mut down,
+            0xFF,
+            0x63,
+            true,
+            t + Duration::from_millis(60)
+        ));
+    }
+
+    #[test]
+    fn keyup_with_different_scancode_releases_regular_vk() {
+        let mut down = HashMap::new();
+        let t = Instant::now();
+
+        assert!(!is_autorepeat(&mut down, 0x41, 0x1E, true, t));
+        // Synthetic KeyUp with scan = 0 (SendInput / AHK / IME) still releases A.
+        assert!(!is_autorepeat(
+            &mut down,
+            0x41,
+            0,
+            false,
+            t + Duration::from_millis(20)
+        ));
+        assert!(!is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            true,
+            t + Duration::from_millis(40)
+        ));
+        // Driver KeyUp with break bit (scan | 0x80) also releases A.
+        assert!(!is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E | 0x80,
+            false,
+            t + Duration::from_millis(60)
+        ));
+        assert!(!is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            true,
+            t + Duration::from_millis(80)
+        ));
+    }
+
+    #[test]
+    fn vk_ff_masks_break_bit_and_zero_scan_clears_all_ff() {
+        let mut down = HashMap::new();
+        let t = Instant::now();
+
+        // Break bit 0x80 on KeyUp still matches the KeyDown scan code.
+        assert!(!is_autorepeat(&mut down, 0xFF, 0x63, true, t));
+        assert!(!is_autorepeat(
+            &mut down,
+            0xFF,
+            0x63 | 0x80,
+            false,
+            t + Duration::from_millis(20)
+        ));
+        assert!(!is_autorepeat(
+            &mut down,
+            0xFF,
+            0x63,
+            true,
+            t + Duration::from_millis(40)
+        ));
+
+        // Hold both Fn (0xFF, 0) and Mic (0xFF, 0x63), plus a regular key.
+        assert!(!is_autorepeat(
+            &mut down,
+            0xFF,
+            0,
+            true,
+            t + Duration::from_millis(50)
+        ));
+        assert!(!is_autorepeat(
+            &mut down,
+            0x41,
+            0x1E,
+            true,
+            t + Duration::from_millis(50)
+        ));
+
+        // KeyUp of 0xFF with masked scan 0 clears all 0xFF entries, leaving regular keys intact.
+        assert!(!is_autorepeat(
+            &mut down,
+            0xFF,
+            0,
+            false,
+            t + Duration::from_millis(70)
+        ));
+        assert!(!down.contains_key(&key_id(0xFF, 0)));
+        assert!(!down.contains_key(&key_id(0xFF, 0x63)));
+        assert!(down.contains_key(&key_id(0x41, 0x1E)));
+    }
+
+    #[test]
+    fn expired_orphan_entries_are_pruned_on_keydown() {
+        let mut down = HashMap::new();
+        let t = Instant::now();
+
+        assert!(!is_autorepeat(&mut down, 0x41, 0x1E, true, t)); // orphan press (no KeyUp)
+        let later = t + MAX_HELD + Duration::from_millis(1);
+        assert!(!is_autorepeat(&mut down, 0x42, 0x30, true, later));
+
+        assert_eq!(down.len(), 1);
+        assert!(!down.contains_key(&key_id(0x41, 0x1E)));
+        assert!(down.contains_key(&key_id(0x42, 0x30)));
+    }
+
+    #[test]
+    fn to_command_propagates_normalized_key_id() {
+        let filter = Filter::new(
+            crate::filter::FilterMode::All,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::filter::SmartAction::Hotkeys,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let now = Instant::now();
+
+        let mic_down = HookEvent {
+            vk_code: 0xFF,
+            scan_code: 0x63,
+            result_label: "Mic".into(),
+            combo_label: "Mic".into(),
+            produces_text: false,
+            is_down: true,
+            modifiers: Modifiers::default(),
+            timestamp: now,
+        };
+        match to_command(mic_down, &filter, LabelMode::Result, false) {
+            Some(RenderCommand::KeyDown { key_id, text, .. }) => {
+                assert_eq!(key_id, (0xFF, 0x63));
+                assert_eq!(text, "Mic");
+            }
+            other => panic!("expected KeyDown, got {other:?}"),
+        }
+
+        let a_up = HookEvent {
+            vk_code: 0x41,
+            scan_code: 0x1E,
+            result_label: String::new(),
+            combo_label: String::new(),
+            produces_text: false,
+            is_down: false,
+            modifiers: Modifiers::default(),
+            timestamp: now,
+        };
+        match to_command(a_up, &filter, LabelMode::Result, false) {
+            Some(RenderCommand::KeyUp { key_id, .. }) => assert_eq!(key_id, (0x41, 0)),
+            other => panic!("expected KeyUp, got {other:?}"),
+        }
     }
 }

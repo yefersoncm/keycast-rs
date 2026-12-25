@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 100" data-dx="-0.9">
+<circle cx="65" cy="47.5" r="17.5" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<line x1="57.7" y1="40.3" x2="57.7" y2="44.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+<line x1="72.3" y1="40.3" x2="72.3" y2="44.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+<path d="M56.3 50.5 H73.7 C73.7 56.5 69.5 58.6 65 58.6 C60.5 58.6 56.3 56.5 56.3 50.5 Z" fill="currentColor" stroke="none"/>
+<text x="94.4" y="85.5" font-size="16.5" text-anchor="start" fill="currentColor">F7</text>
+</svg>

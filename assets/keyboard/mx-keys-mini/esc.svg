@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 100">
+<text x="39.2" y="54.6" font-size="31" text-anchor="start" fill="currentColor">esc</text>
+<!-- The fn lock padlock: glows green while the fn lock is on. -->
+<path class="indicator" d="M94.8 69V67.25A5.15 5.15 0 0 1 105.1 67.25V69" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="butt"/>
+<path class="indicator" fill-rule="evenodd" fill="currentColor" d="M90.5 72H108.9V84.9H90.5Z M95.6 75.8H97V82H95.6Z M97 75.8H99.2V76.9H97Z M94.8 77.9H98V78.9H94.8Z M100 77H101.2V82H100Z M101.2 77H104.3V78.2H101.2Z M104.3 77H105.5V82H104.3Z"/>
+</svg>

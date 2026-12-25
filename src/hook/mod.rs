@@ -28,6 +28,28 @@ pub fn run(tx: Sender<HookEvent>) -> Result<()> {
     }
 }
 
+/// Caps Lock toggle state as tracked by the hook (false if not running).
+pub fn caps_lock_on() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::caps_lock_on()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Correct the tracked Caps Lock state against Windows (non-blocking). Call
+/// periodically; see the Windows implementation for why it is needed.
+pub fn resync_caps_lock() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::resync_caps_lock();
+    }
+}
+
 /// Ask the running hook thread to stop and uninstall the hook. Used for a clean
 /// shutdown (e.g. the tray's Quit). No-op if the hook isn't running.
 pub fn request_stop() {

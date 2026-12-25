@@ -27,6 +27,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input",          # Raw Input (WM_INPUT) for HID media/special keys the LL hook misses
     "Win32_System_Power",      # PowerRegisterForEffectivePowerModeNotifications (Fn+F8 power-mode)
     "Win32_System_SystemInformation",
+    # Keyboard battery over Logitech HID++ (battery.rs)
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
 ] }
 
 # Window creation (cross-platform abstraction, we lean on its Win32 backend)

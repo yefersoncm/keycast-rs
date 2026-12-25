@@ -3,6 +3,60 @@
 use serde::{Deserialize, Serialize};
 
 use crate::filter::{AppRule, FilterMode, SmartAction};
+use crate::keyboard::DEFAULT_LAYOUT_ID;
+
+/// Minimum allowed scale factor for Keyboard Mode.
+pub const KEYBOARD_SCALE_MIN: f32 = 0.5;
+
+/// Maximum allowed scale factor for Keyboard Mode.
+pub const KEYBOARD_SCALE_MAX: f32 = 4.0;
+
+/// Write an `f32` rounded to two decimals, so `config.toml` stays readable.
+fn serialize_two_decimals<S: serde::Serializer>(value: &f32, ser: S) -> Result<S::Ok, S::Error> {
+    let rounded = (f64::from(*value) * 100.0).round() / 100.0;
+    // Formatting through the shortest `f64` text drops the f32 noise.
+    let clean: f64 = format!("{rounded:.2}").parse().unwrap_or(rounded);
+    ser.serialize_f64(clean)
+}
+
+/// Clamp an arbitrary scale value from `config.toml` into a safe, finite range.
+pub fn sanitize_keyboard_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(KEYBOARD_SCALE_MIN, KEYBOARD_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// What the overlay renders on screen.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    /// Traditional floating keycaps for recently pressed keys.
+    #[default]
+    Keys,
+    /// Full on-screen keyboard that highlights held keys in real time.
+    Keyboard,
+}
+
+/// Which legends the on-screen keyboard shows. A display choice only: it does
+/// not depend on the operating system KeyCast runs on.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyLegends {
+    /// Windows names: `ctrl`, Windows logo, `alt`.
+    Windows,
+    /// macOS names and symbols: `control`, `option`, `command`, `delete`, `return`.
+    Mac,
+    /// As printed on the physical keyboard, with both Mac and Windows legends.
+    #[default]
+    Real,
+}
+
+impl KeyLegends {
+    /// All options, in the order shown on the keyboard's selector.
+    pub const ALL: [KeyLegends; 3] = [KeyLegends::Windows, KeyLegends::Mac, KeyLegends::Real];
+}
 
 /// Overlay appearance and positioning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +145,27 @@ pub struct OverlayConfig {
     /// the right edge by newer presses (limited by `max_keys`). Pair with
     /// `max_keys = 1` for a "last key only" demo mode.
     pub keep_until_pushed: bool,
+
+    /// Whether to render loose keycaps (`"keys"`) or a full live keyboard
+    /// (`"keyboard"`). Defaults to `"keys"` to preserve existing behavior.
+    pub display_mode: DisplayMode,
+
+    /// Keyboard layout identifier used when `display_mode = "keyboard"`
+    /// (e.g. `"compact-us"`).
+    pub keyboard_layout: String,
+
+    /// Scale multiplier (`0.5`–`4.0`) applied to the on-screen keyboard.
+    /// Saved with two decimals (`1.53`, not `1.5299999713897705`).
+    #[serde(serialize_with = "serialize_two_decimals")]
+    pub keyboard_scale: f32,
+
+    /// Show the latest key/chord label (e.g. `"Ctrl+Shift+T"`) in a banner
+    /// above the on-screen keyboard.
+    pub keyboard_show_combo: bool,
+
+    /// Legends drawn on the on-screen keyboard: `"windows"`, `"mac"` or
+    /// `"real"` (as printed on the physical keyboard).
+    pub keyboard_legends: KeyLegends,
 }
 
 impl Default for OverlayConfig {
@@ -119,6 +194,11 @@ impl Default for OverlayConfig {
             rise_px: 8.0,
             coalesce_modifiers: false,
             keep_until_pushed: false,
+            display_mode: DisplayMode::Keys,
+            keyboard_layout: DEFAULT_LAYOUT_ID.into(),
+            keyboard_scale: 1.0,
+            keyboard_show_combo: true,
+            keyboard_legends: KeyLegends::Real,
         }
     }
 }
@@ -240,6 +320,11 @@ pub struct HotkeysConfig {
     /// the pause state. Useful to wipe a stuck "Ctrl held" indicator. Empty
     /// string disables the binding.
     pub clear_overlay: String,
+
+    /// Shortcut that switches what the overlay shows: loose keycaps
+    /// ("Teclas sueltas") or the on-screen keyboard ("Teclado"), and saves
+    /// the choice. Empty string disables the binding.
+    pub toggle_display_mode: String,
 }
 
 impl Default for HotkeysConfig {
@@ -248,6 +333,7 @@ impl Default for HotkeysConfig {
             toggle_privacy: "Ctrl+Alt+P".into(),
             edit_position: "Ctrl+Alt+E".into(),
             clear_overlay: "Ctrl+Alt+C".into(),
+            toggle_display_mode: "Ctrl+Alt+K".into(),
         }
     }
 }

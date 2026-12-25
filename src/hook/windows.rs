@@ -11,7 +11,7 @@
 
 use anyhow::Result;
 use crossbeam_channel::Sender;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -39,6 +39,81 @@ static SENDER: OnceLock<Sender<HookEvent>> = OnceLock::new();
 // so the hook uninstalls and the thread exits cleanly. 0 = not yet running.
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
+// Caps Lock toggle state, tracked from the key events the hook sees. A thread
+// that never reads keyboard messages (the overlay) gets a stale answer from
+// GetKeyState, so the overlay reads this instead.
+static CAPS_ON: AtomicBool = AtomicBool::new(false);
+// Whether Caps Lock is physically held, so auto-repeat doesn't toggle again.
+static CAPS_HELD: AtomicBool = AtomicBool::new(false);
+
+// When the hook last saw a Caps Lock event (ms since `clock_ms` started), so a
+// resync right after a toggle can't revert it before Windows has applied it.
+static CAPS_LAST_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+// Whether a resync thread is running, so they never pile up.
+static CAPS_RESYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Quiet period after a Caps Lock event during which a resync is skipped.
+const CAPS_RESYNC_QUIET_MS: u64 = 600;
+
+/// Monotonic milliseconds since the first call.
+fn clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Current Caps Lock toggle state as seen by the hook.
+pub fn caps_lock_on() -> bool {
+    CAPS_ON.load(Ordering::Relaxed)
+}
+
+/// Correct the tracked Caps Lock state against Windows.
+///
+/// Tracking from hook events alone drifts when an event never reaches the
+/// hook: keys typed into an elevated window (UIPI), on the secure desktop
+/// (lock screen, UAC, Ctrl+Alt+Del), or a toggle made by software. The
+/// overlay and hook threads can't ask Windows directly, because `GetKeyState`
+/// there answers from their own stale input state. A short-lived thread
+/// without a message queue does read the live state, so this runs the query
+/// on one. Non-blocking; at most one resync runs at a time.
+pub fn resync_caps_lock() {
+    if CAPS_RESYNC_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("caps-resync".into())
+        .spawn(|| {
+            // SAFETY: GetKeyState is always safe to call.
+            let on = unsafe { GetKeyState(VK_CAPITAL as i32) } & 0x0001 != 0;
+            let quiet = clock_ms().saturating_sub(CAPS_LAST_EVENT_MS.load(Ordering::Relaxed))
+                > CAPS_RESYNC_QUIET_MS;
+            if quiet
+                && !CAPS_HELD.load(Ordering::Relaxed)
+                && CAPS_ON.swap(on, Ordering::Relaxed) != on
+            {
+                log::debug!("Caps Lock state resynced to {on}");
+            }
+            CAPS_RESYNC_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        CAPS_RESYNC_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Update the tracked Caps Lock state for one key event.
+fn track_caps(vk: u32, is_down: bool) {
+    if vk != VK_CAPITAL as u32 {
+        return;
+    }
+    CAPS_LAST_EVENT_MS.store(clock_ms().max(1), Ordering::Relaxed);
+    if is_down {
+        if !CAPS_HELD.swap(true, Ordering::Relaxed) {
+            CAPS_ON.fetch_xor(true, Ordering::Relaxed);
+        }
+    } else {
+        CAPS_HELD.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Ask the hook thread to stop: posts WM_QUIT to its message queue, ending the
 /// `GetMessageW` loop so it unhooks and returns. Safe to call before the thread
 /// has started (no-op) or more than once.
@@ -62,6 +137,14 @@ pub fn run(tx: Sender<HookEvent>) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Hook sender already initialized"))?;
 
     log::debug!("Installing WH_KEYBOARD_LL hook");
+
+    // Seed the tracked Caps Lock state. This thread hasn't read any keyboard
+    // message yet, so GetKeyState reflects the current system state here.
+    // SAFETY: GetKeyState is always safe to call.
+    CAPS_ON.store(
+        unsafe { GetKeyState(VK_CAPITAL as i32) } & 0x0001 != 0,
+        Ordering::Relaxed,
+    );
 
     // SAFETY: SetWindowsHookExW with WH_KEYBOARD_LL accepts null hmod for global hooks
     // in the current process. The callback is a 'static fn so it lives forever.
@@ -127,22 +210,21 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     if is_down || is_up {
         let modifiers = read_modifier_state();
-        // CapsLock toggle state (low bit) and whether the AltGr (right Alt) key is
-        // down. Read once and threaded through so the label logic stays a pure,
-        // testable function of its inputs.
-        let caps_on = (GetKeyState(VK_CAPITAL as i32) & 0x0001) != 0;
-        let altgr = (GetKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0;
         let vk = kb_struct.vkCode;
         let scan = kb_struct.scanCode;
-        let event = HookEvent {
-            vk_code: vk,
-            scan_code: scan,
-            result_label: vk_to_label(vk, scan, modifiers, caps_on),
-            combo_label: combo_label(vk, scan, modifiers, caps_on, altgr),
-            is_down,
-            modifiers,
-            timestamp: Instant::now(),
+        // CapsLock toggle state (low bit) and whether the AltGr (right Alt) key is
+        // down. Only needed on KeyDown — KeyUp never builds labels or calls ToUnicodeEx.
+        let (caps_on, altgr) = if is_down {
+            (
+                // Tracked state: GetKeyState on this thread can be stale.
+                CAPS_ON.load(Ordering::Relaxed),
+                (GetKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0,
+            )
+        } else {
+            (false, false)
         };
+        let event = build_hook_event(vk, scan, is_down, modifiers, caps_on, altgr);
+        track_caps(vk, is_down);
 
         // Non-blocking send: if the receiver is full or gone, we drop the event.
         // Blocking here would stall the hook and Windows would kill us.
@@ -153,6 +235,36 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     // Always pass the event along the hook chain so we don't break other apps
     CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam)
+}
+
+/// Build a [`HookEvent`] from raw hook fields. On `KeyUp`, skip `ToUnicodeEx`
+/// and label composition — release events are only used downstream to clear
+/// held keys.
+fn build_hook_event(
+    vk: u32,
+    scan: u32,
+    is_down: bool,
+    modifiers: Modifiers,
+    caps_on: bool,
+    altgr: bool,
+) -> HookEvent {
+    let (result_label, combo_label, produces_text) = if is_down {
+        let (result_label, produces_text) = resolve_result_label(vk, scan, modifiers, caps_on);
+        let combo = combo_label(vk, scan, modifiers, caps_on, altgr);
+        (result_label, combo, produces_text)
+    } else {
+        (String::new(), String::new(), false)
+    };
+    HookEvent {
+        vk_code: vk,
+        scan_code: scan,
+        result_label,
+        combo_label,
+        produces_text,
+        is_down,
+        modifiers,
+        timestamp: Instant::now(),
+    }
 }
 
 /// Read the current modifier-key state.
@@ -176,59 +288,66 @@ unsafe fn read_modifier_state() -> Modifiers {
 }
 
 /// Build the full human-readable label for a key event, including any modifier
-/// prefixes (e.g. "Ctrl+C", "Win+→", "Shift+Tab").
+/// prefixes (e.g. "Ctrl+C", "Win+→", "Shift+Tab"), and report whether the key
+/// produced a printable text character (`produces_text`).
 ///
 /// The label is composed entirely here, where we have the full OS context (vk,
 /// scan code, layout, modifier state):
 ///   - Lone modifiers and named non-text keys (Enter, F5, arrows, …) use a fixed
-///     name, with chord prefixes when other modifiers are held.
+///     name, with chord prefixes when other modifiers are held (`produces_text = false`).
 ///   - Text-producing keys are resolved to the *character they actually produce*
 ///     on the active layout and modifier state via `ToUnicodeEx`. This gives the
 ///     right case (a/A, ñ/Ñ per Shift+CapsLock), the right symbol (`{`, `!`), and
 ///     handles AltGr — on a Spanish layout AltGr (= Ctrl+Alt) over the `+` key
-///     yields `~`, which we show as `~` rather than "Ctrl+Alt++".
+///     yields `~`, which we show as `~` rather than "Ctrl+Alt++" (`produces_text = true`).
 ///   - When a text key is part of a real shortcut (Ctrl/Alt/Win, where no
-///     character is produced) we show the base key plus the modifier prefixes.
-fn vk_to_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool) -> String {
+///     character is produced) we show the base key plus the modifier prefixes
+///     (`produces_text = false`).
+fn resolve_result_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool) -> (String, bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
     // Lone modifier keys: bare name. (The logic thread skips these, but keep it
     // correct so we never produce nonsense like "Ctrl+Ctrl".)
     match vk as u16 {
-        VK_LSHIFT | VK_RSHIFT | VK_SHIFT => return "Shift".into(),
-        VK_LCONTROL | VK_RCONTROL | VK_CONTROL => return "Ctrl".into(),
-        VK_LMENU | VK_RMENU | VK_MENU => return "Alt".into(),
-        VK_LWIN | VK_RWIN => return "Win".into(),
+        VK_LSHIFT | VK_RSHIFT | VK_SHIFT => return ("Shift".into(), false),
+        VK_LCONTROL | VK_RCONTROL | VK_CONTROL => return ("Ctrl".into(), false),
+        VK_LMENU | VK_RMENU | VK_MENU => return ("Alt".into(), false),
+        VK_LWIN | VK_RWIN => return ("Win".into(), false),
         _ => {}
     }
 
     // Function keys F1..F24 (with chord prefixes).
     if (VK_F1 as u32..=VK_F24 as u32).contains(&vk) {
-        return with_prefixes(&format!("F{}", vk - VK_F1 as u32 + 1), mods);
+        return (
+            with_prefixes(&format!("F{}", vk - VK_F1 as u32 + 1), mods),
+            false,
+        );
     }
 
     // Other named non-text keys take priority over character translation (so Tab
     // stays "Tab", not a literal tab character).
     if let Some(name) = named_key(vk as u16, scan) {
-        return with_prefixes(name, mods);
+        return (with_prefixes(name, mods), false);
     }
 
-    // Text-producing keys. Win is never part of a produced character, and a lone
-    // Alt (without Ctrl) is a menu/accelerator chord — in both cases we go
-    // straight to the chord form. Otherwise ask the OS what character the key
-    // produces under the current modifier state; if it yields one, the modifiers
-    // were consumed into it (plain typing, Shift, CapsLock, or AltGr) and we show
-    // just the character.
-    let force_chord = mods.win || (mods.alt && !mods.ctrl);
+    // Text-producing keys. Win, lone Ctrl (without Alt), and lone Alt (without
+    // Ctrl) are always shortcuts — never text or AltGr — so go straight to the
+    // chord form without invoking ToUnicodeEx. Ctrl+Alt (AltGr) is still
+    // translated so layouts that emit characters like `@` or `~` report
+    // `produces_text = true`.
+    let force_chord = mods.win || (mods.ctrl ^ mods.alt);
     if !force_chord {
         // SAFETY: valid vk/scan from a key event; the 0x4 flag keeps it read-only.
         if let Some(ch) = unsafe { produced_char(vk, scan, mods, caps_on) } {
-            return ch;
+            return (ch, true);
         }
     }
 
     // Shortcut on a text key (e.g. Ctrl+[): show the base key + modifier prefixes.
-    with_prefixes(&base_key_label(vk, scan, mods, caps_on), mods)
+    (
+        with_prefixes(&base_key_label(vk, scan, mods, caps_on), mods),
+        false,
+    )
 }
 
 /// The base key character with letter-case applied (CapsLock XOR Shift), so combos
@@ -481,9 +600,102 @@ unsafe fn translate(
 }
 
 #[cfg(test)]
+mod caps_tests {
+    use super::*;
+
+    #[test]
+    fn caps_toggles_once_per_press_ignoring_autorepeat() {
+        CAPS_ON.store(false, Ordering::Relaxed);
+        CAPS_HELD.store(false, Ordering::Relaxed);
+        let caps = VK_CAPITAL as u32;
+        track_caps(caps, true);
+        track_caps(caps, true); // auto-repeat
+        assert!(caps_lock_on());
+        track_caps(caps, false);
+        track_caps(0x41, true); // other keys don't toggle
+        assert!(caps_lock_on());
+        track_caps(caps, true);
+        track_caps(caps, false);
+        assert!(!caps_lock_on());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW;
+
+    fn vk_to_label(vk: u32, scan: u32, mods: Modifiers, caps_on: bool) -> String {
+        resolve_result_label(vk, scan, mods, caps_on).0
+    }
+
+    #[test]
+    fn produces_text_distinguishes_typing_from_shortcuts_and_named_keys() {
+        let scan_a = unsafe { MapVirtualKeyW(0x41, 0) };
+        let plain = Modifiers::default();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        assert!(resolve_result_label(0x41, scan_a, plain, false).1);
+        assert!(!resolve_result_label(0x41, scan_a, ctrl, false).1);
+        assert!(!resolve_result_label(0x2E, 0, ctrl_alt, false).1); // Ctrl+Alt+Delete
+        assert!(!resolve_result_label(0x0D, 0, plain, false).1); // Enter
+
+        // Lone Ctrl (with or without Shift), lone Alt, and Win always force the
+        // chord path and never report `produces_text = true`.
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let win = Modifiers {
+            win: true,
+            ..Default::default()
+        };
+        let scan_1 = unsafe { MapVirtualKeyW(0x31, 0) };
+        let (cs_label, cs_text) = resolve_result_label(0x31, scan_1, ctrl_shift, false);
+        assert!(!cs_text);
+        assert!(cs_label.starts_with("Ctrl+Shift+"), "got {cs_label:?}");
+
+        let (alt_label, alt_text) = resolve_result_label(0x41, scan_a, alt, false);
+        assert!(!alt_text);
+        assert!(alt_label.starts_with("Alt+"), "got {alt_label:?}");
+
+        let (win_label, win_text) = resolve_result_label(0x41, scan_a, win, false);
+        assert!(!win_text);
+        assert!(win_label.starts_with("Win+"), "got {win_label:?}");
+    }
+
+    #[test]
+    fn keyup_skips_labels_and_produces_text() {
+        let scan_a = unsafe { MapVirtualKeyW(0x41, 0) };
+        let plain = Modifiers::default();
+
+        let down = build_hook_event(0x41, scan_a, true, plain, false, false);
+        assert!(down.is_down);
+        assert!(!down.result_label.is_empty());
+        assert!(!down.combo_label.is_empty());
+        assert!(down.produces_text);
+
+        let up = build_hook_event(0x41, scan_a, false, plain, false, false);
+        assert!(!up.is_down);
+        assert_eq!(up.vk_code, 0x41);
+        assert_eq!(up.scan_code, scan_a);
+        assert!(up.result_label.is_empty());
+        assert!(up.combo_label.is_empty());
+        assert!(!up.produces_text);
+    }
 
     #[test]
     fn named_keys_have_fixed_labels() {

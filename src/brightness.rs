@@ -74,6 +74,7 @@ fn run(tx: Sender<HookEvent>) -> anyhow::Result<()> {
             scan_code: 0,
             result_label: label.clone(),
             combo_label: label.clone(),
+            produces_text: false,
             is_down,
             modifiers: Modifiers::default(),
             timestamp: now,

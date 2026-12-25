@@ -11,11 +11,13 @@
 //! it fades out. We animate at ~60fps while anything is fading, sleep until the
 //! next state transition while keys are merely held, and idle when empty.
 
+pub mod keyboard_renderer;
 pub mod renderer;
 pub mod styles;
+mod svg_icon;
 pub mod window;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -29,24 +31,44 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{Window, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::config::{Anchor, HotkeysConfig, OverlayConfig};
-use crate::events::{LabelOptions, Modifiers, RenderCommand};
+use crate::config::{
+    sanitize_keyboard_scale, Anchor, DisplayMode, HotkeysConfig, KeyLegends, OverlayConfig,
+};
+use crate::events::{KeyId, LabelOptions, Modifiers, RenderCommand};
 use crate::filter::Filter;
 use crate::hotkeys;
 use crate::monitors;
+use crate::telemetry::Telemetry;
 use crate::ui::tray::Tray;
 
+use keyboard_renderer::{ComboBanner, KeyboardMetrics, LitKey};
 use renderer::{DrawItem, Renderer};
 use window::LayeredWindow;
 
-/// Canvas size. The window is fully click-through and transparent where empty,
-/// so an oversized canvas costs nothing and gives keycaps room to grow.
-const CANVAS_W: u32 = 960;
-const CANVAS_H: u32 = 160;
+/// Default canvas size in [`DisplayMode::Keys`]. The window is click-through
+/// and transparent where empty, so an oversized canvas gives keycaps room to grow.
+const KEYS_CANVAS_W: u32 = 960;
+const KEYS_CANVAS_H: u32 = 160;
+
+/// Release fade-out duration for illuminated keys in [`DisplayMode::Keyboard`].
+const KEYBOARD_KEY_FADE: Duration = Duration::from_millis(120);
+
+/// Compute the overlay canvas dimensions `(width, height)` in pixels for `config`.
+pub fn canvas_size_for(config: &OverlayConfig) -> (u32, u32) {
+    match config.display_mode {
+        DisplayMode::Keys => (KEYS_CANVAS_W, KEYS_CANVAS_H),
+        DisplayMode::Keyboard => {
+            let layout = crate::keyboard::resolve(&config.keyboard_layout);
+            let metrics =
+                KeyboardMetrics::new(layout, config.keyboard_scale, config.keyboard_show_combo);
+            (metrics.canvas_w, metrics.canvas_h)
+        }
+    }
+}
 
 /// A new press of the same key within this window of its release counts as a
 /// repeated tap (bumps the "×N" counter) rather than a fresh keycap.
@@ -54,6 +76,9 @@ const TAP_WINDOW: Duration = Duration::from_millis(400);
 
 /// Target frame interval while keycaps are animating (~60fps).
 const FRAME: Duration = Duration::from_millis(16);
+
+/// How often the tracked Caps Lock state is checked against Windows.
+const CAPS_RESYNC_EVERY: Duration = Duration::from_secs(1);
 
 /// While drag is enabled but idle, poll the mouse this often to notice the start
 /// of a drag (cheap; only happens when `drag_enabled`).
@@ -72,7 +97,8 @@ const CONFIG_POLL: Duration = Duration::from_millis(400);
 
 /// Safety net: if a key-up is somehow missed (e.g. focus stolen by the secure
 /// desktop), auto-release a key held longer than this so it can't stick forever.
-const MAX_HELD: Duration = Duration::from_secs(8);
+/// Shared with the logic thread's auto-repeat filter (`src/app.rs`).
+pub(crate) const MAX_HELD: Duration = Duration::from_secs(8);
 
 /// Whether a keycap's physical key is currently held or has been released.
 #[derive(Clone, Copy)]
@@ -86,8 +112,9 @@ pub enum KeyState {
 
 /// A single visible keystroke.
 pub struct Keycap {
-    /// Virtual-key code, used to match a release back to the keycap it ends.
-    pub vk: u32,
+    /// Normalized physical-key identity `(vk, scan)` used to match a release
+    /// back to the keycap it ends (disambiguates `VK 0xFF` hardware keys).
+    pub key_id: KeyId,
     pub text: String,
     /// When the key was pressed (drives the entrance fade-in and minimum dwell).
     pub born: Instant,
@@ -98,6 +125,24 @@ pub struct Keycap {
     /// by the `coalesce_modifiers` option to detect chord-in-progress keycaps
     /// that should be replaced rather than stacked.
     pub had_modifiers: bool,
+}
+
+/// Active state of a single physical key in [`DisplayMode::Keyboard`].
+struct KbKeyEntry {
+    /// Index into the active [`crate::keyboard::KeyboardLayout::keys`].
+    key_index: usize,
+    /// When the key was pressed (drives the [`MAX_HELD`] auto-release safeguard).
+    born: Instant,
+    state: KeyState,
+}
+
+/// Combination label shown above the on-screen keyboard.
+struct KbCombo {
+    text: String,
+    born: Instant,
+    /// `None` while at least one key on the keyboard remains held; `Some(at)`
+    /// once all held keys are released (or immediately if no mapped key is held).
+    released_at: Option<Instant>,
 }
 
 /// Create the overlay and run the winit event loop. Blocks until the loop exits.
@@ -112,14 +157,18 @@ pub fn run(
     paused: Arc<AtomicBool>,
     filter: Arc<RwLock<Filter>>,
     label_opts: Arc<LabelOptions>,
+    telemetry: Telemetry,
 ) -> Result<()> {
-    let mut app = OverlayApp::new(config, hotkey_config, paused, filter, label_opts);
+    let mut app = OverlayApp::new(config, hotkey_config, paused, filter, label_opts, telemetry);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
 
 struct OverlayApp {
     config: OverlayConfig,
+    /// Active canvas dimensions in pixels (mode- and scale-dependent).
+    canvas_w: u32,
+    canvas_h: u32,
     /// Effective content anchor for the current frame: the configured anchor in
     /// free mode, or `Center` when positioned on a grid cell (keys centered).
     anchor: Anchor,
@@ -127,11 +176,47 @@ struct OverlayApp {
     layered: Option<LayeredWindow>,
     renderer: Option<Renderer>,
     keycaps: VecDeque<Keycap>,
+    /// Illuminated (held or fading) keys in [`DisplayMode::Keyboard`].
+    kb_keys: HashMap<KeyId, KbKeyEntry>,
+    /// Optional combination banner above the keyboard in [`DisplayMode::Keyboard`].
+    kb_combo: Option<KbCombo>,
+    /// Caps Lock toggle state, mirrored by the keyboard's Caps Lock LED.
+    caps_on: bool,
+    /// When the Caps Lock state was last resynced against Windows.
+    last_caps_resync: Instant,
+    /// Keyboard battery shown on the top bar (`None` = unknown, not drawn).
+    battery: Option<crate::battery::BatteryStatus>,
+    /// Easy-Switch channel lit on F1-F3 (`None` = unknown).
+    channel: Option<u8>,
+    /// Keyboard fn lock as last read (`Some(true)`: F1–F12 send F-keys
+    /// without fn), shown as the LED on esc.
+    fn_lock: Option<bool>,
+    /// Top-row columns the keyboard reported held over HID++, as last read.
+    hid_held: u32,
+    /// When to let go of esc and fn, lit for a moment when fn+esc toggled the
+    /// fn lock (the keyboard reports the toggle, not the keys).
+    fn_lock_flash_until: Option<Instant>,
     /// Whether the last presented frame was empty, so we present exactly one
     /// clearing frame when the overlay goes idle instead of redrawing forever.
     last_empty: bool,
     /// Drag-to-position state (only used when `config.drag_enabled`).
     dragging: bool,
+    /// Resizing the keyboard from its bottom-right grip: `(start_scale,
+    /// start_cursor_dx)` where `dx` is the cursor's distance from the left edge.
+    resizing: Option<(f32, i32)>,
+    /// Keyboard folded down to its top bar by the minimize button.
+    kb_minimized: bool,
+    /// The keyboard's close (X) button was clicked: exit like the tray's Quit.
+    quit_requested: bool,
+    /// Mouse cursor currently shown over the overlay.
+    cursor_icon: CursorIcon,
+    /// The mouse is over the resize corner (or resizing): its border glows.
+    grip_hot: bool,
+    /// Left-button state seen on the previous `poll_drag`, so a drag only starts
+    /// on an up→down transition over the overlay (never steals one begun elsewhere).
+    prev_left_down: bool,
+    /// While in the future, the battery icon also shows its percentage.
+    battery_percent_until: Option<Instant>,
     /// Cursor-to-overlay offset captured when a drag starts.
     drag_offset: (i32, i32),
     /// Overlay position when the drag started, to detect whether it actually moved.
@@ -174,6 +259,9 @@ struct OverlayApp {
     /// them so `label_mode` / `show_modifiers_alone` edits apply live, like the
     /// filter.
     label_opts: Arc<LabelOptions>,
+    /// Shared telemetry sink. Updated on live config reload so disabling
+    /// telemetry in Settings immediately stops recording without a restart.
+    telemetry: Telemetry,
     /// One-shot "edit position" mode: while true the overlay draws an
     /// instructional plate, grabs the mouse anywhere, and the next completed
     /// drag (or Esc) repositions it and turns the mode back off.
@@ -190,19 +278,39 @@ impl OverlayApp {
         paused: Arc<AtomicBool>,
         filter: Arc<RwLock<Filter>>,
         label_opts: Arc<LabelOptions>,
+        telemetry: Telemetry,
     ) -> Self {
+        let (canvas_w, canvas_h) = canvas_size_for(&config);
         Self {
             anchor: config.anchor,
             config,
+            canvas_w,
+            canvas_h,
             window: None,
             layered: None,
             renderer: None,
             keycaps: VecDeque::new(),
+            kb_keys: HashMap::new(),
+            kb_combo: None,
+            caps_on: false,
+            last_caps_resync: Instant::now(),
+            battery: None,
+            channel: None,
+            fn_lock: None,
+            hid_held: 0,
+            fn_lock_flash_until: None,
             last_empty: true,
             dragging: false,
+            prev_left_down: false,
+            battery_percent_until: None,
             drag_offset: (0, 0),
             drag_start: (0, 0),
             drag_freeze_at: None,
+            resizing: None,
+            kb_minimized: false,
+            quit_requested: false,
+            cursor_icon: CursorIcon::Default,
+            grip_hot: false,
             paused,
             tray: None,
             settings_child: None,
@@ -215,6 +323,7 @@ impl OverlayApp {
             hotkeys: None,
             filter,
             label_opts,
+            telemetry,
             edit_mode: false,
             edit_monitors: Vec::new(),
         }
@@ -229,6 +338,7 @@ impl OverlayApp {
         let toggle_id = reg.toggle_privacy;
         let clear_id = reg.clear_overlay;
         let edit_id = reg.edit_position;
+        let mode_id = reg.toggle_display_mode;
         for id in hotkeys::Registered::drain_pressed() {
             if Some(id) == toggle_id {
                 let now_paused = !self.paused.load(Ordering::Relaxed);
@@ -238,17 +348,47 @@ impl OverlayApp {
                     tray.show_keys_item.set_checked(!now_paused);
                 }
                 if now_paused {
-                    self.keycaps.clear();
+                    self.clear_active_keys();
                 }
                 self.request_redraw();
             } else if Some(id) == clear_id {
                 log::info!("Hotkey: clear overlay");
-                self.keycaps.clear();
+                self.clear_active_keys();
                 self.request_redraw();
             } else if Some(id) == edit_id {
                 log::info!("Hotkey: edit position");
                 self.enter_edit_mode();
+            } else if Some(id) == mode_id {
+                let mode = match self.config.display_mode {
+                    DisplayMode::Keys => DisplayMode::Keyboard,
+                    DisplayMode::Keyboard => DisplayMode::Keys,
+                };
+                log::info!("Hotkey: display mode {mode:?}");
+                self.set_display_mode(mode);
             }
+        }
+    }
+
+    /// Switch what the overlay shows (loose keycaps or the keyboard), apply it
+    /// at once and save it, keeping the tray's checks in step.
+    fn set_display_mode(&mut self, mode: DisplayMode) {
+        if self.config.display_mode != mode {
+            let mut new = self.config.clone();
+            new.display_mode = mode;
+            self.apply_config(new);
+            match crate::config::Config::load_or_default() {
+                Ok(mut cfg) => {
+                    cfg.overlay.display_mode = mode;
+                    if let Err(e) = cfg.save() {
+                        log::error!("Failed to save display mode: {e}");
+                    }
+                }
+                Err(e) => log::error!("Failed to load config to save display mode: {e}"),
+            }
+        }
+        // Also after a click on the item already checked, which muda unchecked.
+        if let Some(tray) = &self.tray {
+            tray.set_display_mode(mode);
         }
     }
 
@@ -267,6 +407,8 @@ impl OverlayApp {
             tray.show_keys_id.clone(),
             tray.edit_position_id.clone(),
         );
+        let (keys_mode_id, keyboard_mode_id) =
+            (tray.keys_mode_id.clone(), tray.keyboard_mode_id.clone());
         let mut clicked = Vec::new();
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             clicked.push(event.id);
@@ -280,6 +422,12 @@ impl OverlayApp {
                 self.open_settings();
             } else if id == edit_position_id {
                 self.enter_edit_mode();
+            } else if id == keys_mode_id {
+                log::info!("Tray: Teclas sueltas");
+                self.set_display_mode(DisplayMode::Keys);
+            } else if id == keyboard_mode_id {
+                log::info!("Tray: Teclado");
+                self.set_display_mode(DisplayMode::Keyboard);
             } else if id == show_keys_id {
                 // muda already flipped the checkmark, so this is the new state:
                 // checked = showing keys, hence paused = !checked.
@@ -291,7 +439,7 @@ impl OverlayApp {
                 log::info!("Tray: Mostrar teclas = {showing}");
                 if !showing {
                     // Pausing: drop anything currently on screen immediately.
-                    self.keycaps.clear();
+                    self.clear_active_keys();
                     self.request_redraw();
                 }
             }
@@ -319,8 +467,12 @@ impl OverlayApp {
                 .or_else(|| mons.iter().find(|m| m.is_primary))
                 .or_else(|| mons.first());
             if let Some(m) = target {
-                let (x, y) =
-                    monitors::grid_cell_position(m, self.config.grid_cell, CANVAS_W, CANVAS_H);
+                let (x, y) = monitors::grid_cell_position(
+                    m,
+                    self.config.grid_cell,
+                    self.canvas_w,
+                    self.canvas_h,
+                );
                 self.config.x = x;
                 self.config.y = y;
                 self.config.monitor_id = m.id.clone();
@@ -341,8 +493,8 @@ impl OverlayApp {
                 mons,
                 self.config.x,
                 self.config.y,
-                CANVAS_W,
-                CANVAS_H,
+                self.canvas_w,
+                self.canvas_h,
                 &self.config.monitor_id,
             );
             if (nx, ny) != (self.config.x, self.config.y) {
@@ -407,6 +559,7 @@ impl OverlayApp {
 
         match crate::config::Config::load_or_default() {
             Ok(cfg) => {
+                self.telemetry.update_from_config(&cfg.telemetry);
                 self.apply_filter(&cfg.filter);
                 self.apply_config(cfg.overlay);
             }
@@ -429,21 +582,43 @@ impl OverlayApp {
         }
     }
 
-    /// Adopt a new overlay config at runtime: re-resolve placement, rebuild the
-    /// renderer if the font size changed, re-apply the click-through style if
-    /// dragging was toggled, and push label options to the shared atomics so the
-    /// logic thread picks them up live. The privacy filter is reloaded separately
-    /// via `apply_filter`.
+    /// Adopt a new overlay config at runtime: recompute canvas dimensions,
+    /// re-resolve placement, recreate the `LayeredWindow`/`Renderer` when the
+    /// canvas size or font size changes, update click-through state, and push
+    /// label/mode options to the logic thread's shared atomics.
     fn apply_config(&mut self, new: OverlayConfig) {
         log::info!("Applying live config change");
+        let old_mode = self.config.display_mode;
+        let old_layout = self.config.keyboard_layout.clone();
         let old_font = self.config.font_size;
-        let old_drag = self.config.drag_enabled;
+        let old_click_through = self.effective_click_through();
+        let old_size = (self.canvas_w, self.canvas_h);
 
         self.config = new;
+        let (new_w, new_h) = canvas_size_for(&self.config);
+        self.canvas_w = new_w;
+        self.canvas_h = new_h;
 
-        // Push label options to the logic thread (live; no restart).
-        self.label_opts
-            .set(self.config.label_mode, self.config.show_modifiers_alone);
+        if self.config.display_mode != old_mode || self.config.keyboard_layout != old_layout {
+            self.clear_active_keys();
+            self.last_empty = false;
+        }
+        // A mode chosen in Settings (or by editing the file) shows in the tray.
+        if self.config.display_mode != old_mode {
+            if let Some(tray) = &self.tray {
+                tray.set_display_mode(self.config.display_mode);
+            }
+        }
+        if !self.config.keyboard_show_combo {
+            self.kb_combo = None;
+        }
+
+        // Push label and mode options to the logic thread (live; no restart).
+        self.label_opts.set(
+            self.config.label_mode,
+            self.config.show_modifiers_alone,
+            self.config.display_mode,
+        );
 
         match monitors::enumerate() {
             Ok(mons) => {
@@ -460,8 +635,12 @@ impl OverlayApp {
             }
         }
 
-        if self.config.font_size != old_font {
-            match Renderer::new(CANVAS_W, CANVAS_H, self.config.font_size) {
+        let size_changed = (self.canvas_w, self.canvas_h) != old_size;
+        if size_changed {
+            self.recreate_surfaces();
+            self.last_empty = false;
+        } else if self.config.font_size != old_font {
+            match Renderer::new(self.canvas_w, self.canvas_h, self.config.font_size) {
                 Ok(r) => self.renderer = Some(r),
                 Err(e) => log::error!(
                     "Failed to rebuild renderer for font size {}: {e}",
@@ -470,9 +649,9 @@ impl OverlayApp {
             }
         }
 
-        if self.config.drag_enabled != old_drag {
-            // Edit mode forces click-through off; don't fight it on a live edit.
-            self.set_click_through(!self.config.drag_enabled && !self.edit_mode);
+        let new_click_through = self.effective_click_through();
+        if new_click_through != old_click_through {
+            self.set_click_through(new_click_through);
         }
 
         self.request_redraw();
@@ -534,7 +713,7 @@ impl OverlayApp {
             .with_decorations(false)
             .with_resizable(false)
             .with_transparent(false) // we manage layering ourselves, not via DWM
-            .with_inner_size(PhysicalSize::new(CANVAS_W, CANVAS_H))
+            .with_inner_size(PhysicalSize::new(self.canvas_w, self.canvas_h))
             .with_position(PhysicalPosition::new(self.config.x, self.config.y))
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_skip_taskbar(true);
@@ -557,21 +736,20 @@ impl OverlayApp {
             }
         };
 
-        // SAFETY: hwnd belongs to the window we just created and own. When drag
-        // is enabled the window must NOT be click-through, so it can catch the
-        // mouse on the handle/keycaps.
-        unsafe { window::apply_overlay_styles(hwnd, !self.config.drag_enabled) };
+        // SAFETY: hwnd belongs to the window we just created and own.
+        unsafe { window::apply_overlay_styles(hwnd, self.effective_click_through()) };
 
-        let layered = match unsafe { LayeredWindow::new(hwnd, CANVAS_W as i32, CANVAS_H as i32) } {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("Failed to set up layered window: {e}");
-                event_loop.exit();
-                return;
-            }
-        };
+        let layered =
+            match unsafe { LayeredWindow::new(hwnd, self.canvas_w as i32, self.canvas_h as i32) } {
+                Ok(l) => l,
+                Err(e) => {
+                    log::error!("Failed to set up layered window: {e}");
+                    event_loop.exit();
+                    return;
+                }
+            };
 
-        let renderer = match Renderer::new(CANVAS_W, CANVAS_H, self.config.font_size) {
+        let renderer = match Renderer::new(self.canvas_w, self.canvas_h, self.config.font_size) {
             Ok(r) => r,
             Err(e) => {
                 log::error!("Failed to initialize renderer: {e}");
@@ -581,11 +759,12 @@ impl OverlayApp {
         };
 
         log::info!(
-            "Overlay ready at ({}, {}), {}x{} (drag {})",
+            "Overlay ready at ({}, {}), {}x{} (mode={:?}, drag {})",
             self.config.x,
             self.config.y,
-            CANVAS_W,
-            CANVAS_H,
+            self.canvas_w,
+            self.canvas_h,
+            self.config.display_mode,
             if self.config.drag_enabled {
                 "enabled"
             } else {
@@ -606,20 +785,34 @@ impl OverlayApp {
         self.redraw();
     }
 
-    /// Handle a key press. Auto-repeat (a key already held generates repeated
-    /// key-downs) is ignored. When `count_taps` is on, a quick re-tap of a
-    /// just-released key bumps its counter instead of stacking a new keycap.
-    /// When `coalesce_modifiers` is on and the previous keycap is a still-held
-    /// chord-in-progress, the new press replaces it in place so a chord like
-    /// Ctrl→Shift→S shows as one growing keycap instead of three stacked.
-    fn press(&mut self, vk: u32, text: String, born: Instant, mods: Modifiers) {
+    /// Clear all active key visuals in both modes (used on pause, clear hotkey,
+    /// edit-position entry, and mode/layout switches).
+    fn clear_active_keys(&mut self) {
+        self.keycaps.clear();
+        self.kb_keys.clear();
+        self.kb_combo = None;
+    }
+
+    /// Whether the overlay window should have `WS_EX_TRANSPARENT` enabled.
+    /// In both modes the window catches the mouse while dragging is enabled
+    /// (or while repositioning in `edit_mode`), and is click-through otherwise.
+    fn effective_click_through(&self) -> bool {
+        !(self.edit_mode || self.config.drag_enabled)
+    }
+
+    /// Handle a key press, returning `true` if visible state changed.
+    fn press(&mut self, key_id: KeyId, text: String, born: Instant, mods: Modifiers) -> bool {
+        if self.config.display_mode == DisplayMode::Keyboard {
+            return self.press_keyboard(key_id, text, born);
+        }
+
         // Already held? It's auto-repeat — ignore.
         if self
             .keycaps
             .iter()
-            .any(|k| k.vk == vk && matches!(k.state, KeyState::Held))
+            .any(|k| k.key_id == key_id && matches!(k.state, KeyState::Held))
         {
-            return;
+            return false;
         }
 
         // Rapid re-tap: coalesce only with the *most recent* keycap, and only if
@@ -627,7 +820,7 @@ impl OverlayApp {
         // recent, so the counter naturally resets — taps must be consecutive.
         if self.config.count_taps {
             if let Some(k) = self.keycaps.back_mut() {
-                if k.vk == vk {
+                if k.key_id == key_id {
                     if let KeyState::Released { at } = k.state {
                         if born.saturating_duration_since(at) < TAP_WINDOW {
                             k.repeats += 1;
@@ -635,7 +828,7 @@ impl OverlayApp {
                             k.born = born;
                             k.text = text; // refresh in case case/modifiers changed
                             k.had_modifiers = mods.any();
-                            return;
+                            return true;
                         }
                     }
                 }
@@ -649,18 +842,18 @@ impl OverlayApp {
         if self.config.coalesce_modifiers {
             if let Some(k) = self.keycaps.back_mut() {
                 if matches!(k.state, KeyState::Held) && (k.had_modifiers || mods.any()) {
-                    k.vk = vk;
+                    k.key_id = key_id;
                     k.text = text;
                     k.born = born;
                     k.repeats = 1;
                     k.had_modifiers = mods.any();
-                    return;
+                    return true;
                 }
             }
         }
 
         self.keycaps.push_back(Keycap {
-            vk,
+            key_id,
             text,
             born,
             state: KeyState::Held,
@@ -671,42 +864,208 @@ impl OverlayApp {
         while self.keycaps.len() > max {
             self.keycaps.pop_front();
         }
+        true
     }
 
-    /// Handle a key release: transition the most recent still-held keycap for
-    /// this key into its released (fading) state.
-    fn release(&mut self, vk: u32, at: Instant) {
+    /// Handle a key press in [`DisplayMode::Keyboard`]. Illuminates the mapped
+    /// physical key (if illuminable) and updates the optional combo banner.
+    fn press_keyboard(&mut self, key_id: KeyId, text: String, born: Instant) -> bool {
+        let layout = crate::keyboard::resolve(&self.config.keyboard_layout);
+        let mut changed = false;
+
+        if let Some(key_index) = layout.key_index_for_code(key_id) {
+            if let Some(existing) = self.kb_keys.get(&key_id) {
+                if matches!(existing.state, KeyState::Held) {
+                    return false;
+                }
+            }
+            self.kb_keys.insert(
+                key_id,
+                KbKeyEntry {
+                    key_index,
+                    born,
+                    state: KeyState::Held,
+                },
+            );
+            changed = true;
+            // fn never reports itself: light it with a key only fn produces.
+            if crate::keyboard::implies_fn(key_id, crate::battery::f_keys_standard()) {
+                if let Some(fn_index) = layout.key_index_for_code(crate::keyboard::FN_KEY) {
+                    self.kb_keys.insert(
+                        fn_companion(key_id),
+                        KbKeyEntry {
+                            key_index: fn_index,
+                            born,
+                            state: KeyState::Held,
+                        },
+                    );
+                }
+            }
+        }
+
+        if self.config.keyboard_show_combo
+            && !text.is_empty()
+            && (self.config.show_modifiers_alone || !crate::app::is_modifier_vk(key_id.0))
+        {
+            let any_held = self
+                .kb_keys
+                .values()
+                .any(|e| matches!(e.state, KeyState::Held));
+            self.kb_combo = Some(KbCombo {
+                text,
+                born,
+                released_at: if any_held { None } else { Some(born) },
+            });
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Handle a key release, returning `true` if a held key transitioned to released.
+    /// An unmatched `KeyUp` (e.g. for a press rejected by the privacy filter)
+    /// returns `false` without lighting anything or triggering a redraw.
+    fn release(&mut self, key_id: KeyId, at: Instant) -> bool {
+        if self.config.display_mode == DisplayMode::Keyboard {
+            return self.release_keyboard(key_id, at);
+        }
+
         if let Some(kc) = self
             .keycaps
             .iter_mut()
             .rev()
-            .find(|k| k.vk == vk && matches!(k.state, KeyState::Held))
+            .find(|k| k.key_id == key_id && matches!(k.state, KeyState::Held))
         {
             kc.state = KeyState::Released { at };
+            true
+        } else if key_id == (0xFF, 0) {
+            let mut changed = false;
+            for kc in self
+                .keycaps
+                .iter_mut()
+                .filter(|k| k.key_id.0 == 0xFF && matches!(k.state, KeyState::Held))
+            {
+                kc.state = KeyState::Released { at };
+                changed = true;
+            }
+            changed
+        } else {
+            false
         }
     }
 
-    /// Auto-release stuck held keys, then drop keycaps whose fade-out is complete.
-    /// When `keep_until_pushed` is on, released keycaps are never dropped here —
-    /// they stay until `max_keys` shoves them off the left side.
-    fn prune(&mut self, now: Instant) {
+    /// Handle a key release in [`DisplayMode::Keyboard`].
+    fn release_keyboard(&mut self, key_id: KeyId, at: Instant) -> bool {
+        let mut changed = false;
+        if let Some(entry) = self.kb_keys.get_mut(&fn_companion(key_id)) {
+            if matches!(entry.state, KeyState::Held) {
+                entry.state = KeyState::Released { at };
+                changed = true;
+            }
+        }
+        if let Some(entry) = self.kb_keys.get_mut(&key_id) {
+            if matches!(entry.state, KeyState::Held) {
+                entry.state = KeyState::Released { at };
+                changed = true;
+            }
+        } else if key_id == (0xFF, 0) {
+            for (&(vk, _), entry) in self.kb_keys.iter_mut() {
+                if vk == 0xFF && matches!(entry.state, KeyState::Held) {
+                    entry.state = KeyState::Released { at };
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            let any_held = self
+                .kb_keys
+                .values()
+                .any(|e| matches!(e.state, KeyState::Held));
+            if !any_held {
+                if let Some(combo) = self.kb_combo.as_mut() {
+                    if combo.released_at.is_none() {
+                        combo.released_at = Some(at);
+                    }
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Auto-release stuck held keys (`MAX_HELD`), then drop finished fades.
+    /// Returns `true` if any active state changed or expired so the caller can
+    /// schedule one final clearing redraw when transitioning out of a fade.
+    fn prune(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+
+        // 1. Loose-keycaps mode state.
         for kc in self.keycaps.iter_mut() {
             if matches!(kc.state, KeyState::Held)
                 && now.saturating_duration_since(kc.born) >= MAX_HELD
             {
                 kc.state = KeyState::Released { at: now };
+                changed = true;
             }
         }
-        if self.config.keep_until_pushed {
-            return;
+        if !self.config.keep_until_pushed {
+            let duration = Duration::from_millis(self.config.duration_ms);
+            let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
+            let before = self.keycaps.len();
+            self.keycaps
+                .retain(|kc| match release_effective(kc, duration) {
+                    Some(release) => now < release + fade_out,
+                    None => true,
+                });
+            if self.keycaps.len() != before {
+                changed = true;
+            }
         }
-        let duration = Duration::from_millis(self.config.duration_ms);
-        let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
-        self.keycaps
-            .retain(|kc| match release_effective(kc, duration) {
-                Some(release) => now < release + fade_out,
-                None => true, // still held
-            });
+
+        // 2. Keyboard mode state.
+        for entry in self.kb_keys.values_mut() {
+            if matches!(entry.state, KeyState::Held)
+                && now.saturating_duration_since(entry.born) >= MAX_HELD
+            {
+                entry.state = KeyState::Released { at: now };
+                changed = true;
+            }
+        }
+        let before_kb = self.kb_keys.len();
+        self.kb_keys.retain(|_, entry| match entry.state {
+            KeyState::Held => true,
+            KeyState::Released { at } => now < at + KEYBOARD_KEY_FADE,
+        });
+        if self.kb_keys.len() != before_kb {
+            changed = true;
+        }
+
+        if !self.config.keyboard_show_combo {
+            if self.kb_combo.take().is_some() {
+                changed = true;
+            }
+        } else if let Some(combo) = self.kb_combo.as_mut() {
+            let any_held = self
+                .kb_keys
+                .values()
+                .any(|e| matches!(e.state, KeyState::Held));
+            if combo.released_at.is_none() && !any_held {
+                combo.released_at = Some(now);
+                changed = true;
+            }
+            if let Some(rel) = combo.released_at {
+                let duration = Duration::from_millis(self.config.duration_ms);
+                let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
+                let eff_rel = rel.max(combo.born + duration);
+                if !self.config.keep_until_pushed && now >= eff_rel + fade_out {
+                    self.kb_combo = None;
+                    changed = true;
+                }
+            }
+        }
+
+        changed
     }
 
     fn request_redraw(&self) {
@@ -725,17 +1084,130 @@ impl OverlayApp {
     /// Render the current frame and present it.
     fn redraw(&mut self) {
         let now = self.effective_now();
-        self.prune(now);
+        let _ = self.prune(now);
 
         let (Some(renderer), Some(layered)) = (self.renderer.as_mut(), self.layered.as_ref())
         else {
             return;
         };
 
+        if self.config.display_mode == DisplayMode::Keyboard {
+            let layout = crate::keyboard::resolve(&self.config.keyboard_layout);
+            if self.edit_mode {
+                let plate = edit_plate_text(
+                    self.config.x,
+                    self.config.y,
+                    self.canvas_w,
+                    self.canvas_h,
+                    &self.edit_monitors,
+                );
+                let pixmap = renderer.render_keyboard(
+                    layout,
+                    self.config.keyboard_scale,
+                    self.config.keyboard_show_combo,
+                    &self.config.theme,
+                    &[],
+                    false,
+                    self.config.keyboard_legends,
+                    self.battery,
+                    self.channel,
+                    self.fn_lock == Some(true),
+                    self.battery_percent_until
+                        .is_some_and(|t| Instant::now() < t),
+                    self.grip_hot,
+                    None,
+                    Some(&plate),
+                );
+                // SAFETY: pixmap matches the layered window's dimensions.
+                unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+                self.last_empty = false;
+                return;
+            }
+
+            let mut lit_keys: Vec<LitKey> = Vec::with_capacity(self.kb_keys.len());
+            for entry in self.kb_keys.values() {
+                let intensity = match entry.state {
+                    KeyState::Held => 1.0,
+                    KeyState::Released { at } => 1.0 - linear_progress(at, now, KEYBOARD_KEY_FADE),
+                };
+                if intensity <= 0.0 {
+                    continue;
+                }
+                if let Some(existing) = lit_keys.iter_mut().find(|l| l.index == entry.key_index) {
+                    existing.intensity = existing.intensity.max(intensity);
+                } else {
+                    lit_keys.push(LitKey {
+                        index: entry.key_index,
+                        intensity,
+                    });
+                }
+            }
+
+            let duration = Duration::from_millis(self.config.duration_ms);
+            let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
+            // In Mac legends the banner names modifiers as the Mac legends on
+            // the same physical keys do.
+            let mac_text = if self.config.keyboard_legends == KeyLegends::Mac {
+                self.kb_combo.as_ref().map(|c| mac_combo_text(&c.text))
+            } else {
+                None
+            };
+            let combo = if self.config.keyboard_show_combo {
+                self.kb_combo.as_ref().and_then(|c| {
+                    let opacity =
+                        kb_combo_opacity(c, now, duration, fade_out, self.config.keep_until_pushed);
+                    (opacity > 0.0).then_some(ComboBanner {
+                        text: mac_text.as_deref().unwrap_or(&c.text),
+                        opacity,
+                    })
+                })
+            } else {
+                None
+            };
+
+            let _ = renderer.render_keyboard(
+                layout,
+                self.config.keyboard_scale,
+                self.config.keyboard_show_combo,
+                &self.config.theme,
+                &lit_keys,
+                self.caps_on,
+                self.config.keyboard_legends,
+                self.battery,
+                self.channel,
+                self.fn_lock == Some(true),
+                self.battery_percent_until
+                    .is_some_and(|t| Instant::now() < t),
+                self.grip_hot,
+                combo,
+                None,
+            );
+            let pixmap = if self.kb_minimized {
+                let m = KeyboardMetrics::new(
+                    layout,
+                    self.config.keyboard_scale,
+                    self.config.keyboard_show_combo,
+                );
+                renderer.clear_rows_from(m.chassis_y.round() as u32)
+            } else {
+                renderer.pixmap()
+            };
+            // SAFETY: pixmap matches the layered window's dimensions.
+            unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+            self.last_empty = self.kb_keys.is_empty() && self.kb_combo.is_none();
+            return;
+        }
+
         // Edit-position mode: draw a single centered instructional plate with
         // live coordinates instead of the normal keycaps.
         if self.edit_mode {
-            let text = edit_plate_text(self.config.x, self.config.y, &self.edit_monitors);
+            let text = edit_plate_text(
+                self.config.x,
+                self.config.y,
+                self.canvas_w,
+                self.canvas_h,
+                &self.edit_monitors,
+            );
             let style = (&self.config).into();
             let pixmap = renderer.render(
                 &[DrawItem {
@@ -790,12 +1262,45 @@ impl OverlayApp {
         self.last_empty = self.keycaps.is_empty();
     }
 
+    /// Recreate the layered window surface and renderer after the canvas size
+    /// changed, keeping the window's top-left at `(config.x, config.y)`.
+    fn recreate_surfaces(&mut self) {
+        if let Some(w) = &self.window {
+            let _ = w.request_inner_size(PhysicalSize::new(self.canvas_w, self.canvas_h));
+            w.set_outer_position(PhysicalPosition::new(self.config.x, self.config.y));
+            match raw_hwnd(w) {
+                Ok(hwnd) => {
+                    self.layered = None;
+                    match unsafe {
+                        LayeredWindow::new(hwnd, self.canvas_w as i32, self.canvas_h as i32)
+                    } {
+                        Ok(l) => self.layered = Some(l),
+                        Err(e) => log::error!(
+                            "Failed to recreate layered window ({}x{}): {e}",
+                            self.canvas_w,
+                            self.canvas_h
+                        ),
+                    }
+                }
+                Err(e) => log::error!("Could not obtain HWND to resize overlay: {e}"),
+            }
+        }
+        match Renderer::new(self.canvas_w, self.canvas_h, self.config.font_size) {
+            Ok(r) => self.renderer = Some(r),
+            Err(e) => log::error!(
+                "Failed to recreate renderer ({}x{}): {e}",
+                self.canvas_w,
+                self.canvas_h
+            ),
+        }
+    }
+
     /// Persist the current overlay position to disk after a drag. Switches to
     /// free positioning (clears the grid cell) and records the monitor it ended on.
     fn persist_position(&mut self) {
         if let Ok(mons) = monitors::enumerate() {
-            let cx = self.config.x + CANVAS_W as i32 / 2;
-            let cy = self.config.y + CANVAS_H as i32 / 2;
+            let cx = self.config.x + self.canvas_w as i32 / 2;
+            let cy = self.config.y + self.canvas_h as i32 / 2;
             if let Some(m) = monitors::monitor_at(&mons, cx, cy)
                 .or_else(|| monitors::monitor_at(&mons, self.config.x, self.config.y))
             {
@@ -831,6 +1336,82 @@ impl OverlayApp {
         // SAFETY: both queries are always safe.
         let down = unsafe { window::left_button_down() };
         let (cx, cy) = unsafe { window::cursor_pos() };
+        let prev_down = std::mem::replace(&mut self.prev_left_down, down);
+
+        if let Some((start_scale, start_dx)) = self.resizing {
+            if down {
+                let dx = (cx - self.config.x).max(1);
+                let target = resize_scale(start_scale, start_dx, dx);
+                if (target - self.config.keyboard_scale).abs() >= 0.005 {
+                    self.set_keyboard_scale(target);
+                }
+            } else {
+                self.resizing = None;
+                log::debug!("resize end: scale={}", self.config.keyboard_scale);
+                if (self.config.keyboard_scale - start_scale).abs() >= 0.005 {
+                    self.persist_keyboard_scale();
+                }
+                if self.edit_mode {
+                    self.exit_edit_mode();
+                }
+            }
+            return;
+        }
+
+        if !self.dragging {
+            self.update_cursor(cx, cy);
+        }
+
+        if drag_should_start(prev_down, down, || {
+            self.kb_hit(cx, cy) == Some(KbZone::Close)
+        }) {
+            self.quit_requested = true;
+            return;
+        }
+
+        let mut picked = None;
+        if drag_should_start(prev_down, down, || match self.kb_hit(cx, cy) {
+            Some(KbZone::Legends(l)) => {
+                picked = Some(l);
+                true
+            }
+            _ => false,
+        }) {
+            if let Some(l) = picked {
+                self.set_keyboard_legends(l);
+            }
+            return;
+        }
+
+        if drag_should_start(prev_down, down, || {
+            self.kb_hit(cx, cy) == Some(KbZone::Minimize)
+        }) {
+            self.kb_minimized = !self.kb_minimized;
+            log::debug!("keyboard minimized: {}", self.kb_minimized);
+            self.last_empty = false;
+            self.request_redraw();
+            return;
+        }
+
+        if drag_should_start(prev_down, down, || {
+            self.kb_hit(cx, cy) == Some(KbZone::Battery)
+        }) {
+            self.battery_percent_until = toggle_until(
+                self.battery_percent_until,
+                Instant::now(),
+                BATTERY_PERCENT_SHOW,
+            );
+            self.last_empty = false;
+            self.request_redraw();
+            return;
+        }
+
+        if drag_should_start(prev_down, down, || self.on_resize_grip(cx, cy)) {
+            let dx = (cx - self.config.x).max(1);
+            self.resizing = Some((sanitize_keyboard_scale(self.config.keyboard_scale), dx));
+            log::debug!("resize start: cursor ({cx}, {cy})");
+            return;
+        }
 
         if self.dragging {
             if down {
@@ -849,6 +1430,18 @@ impl OverlayApp {
                             *at = at.checked_add(delta).unwrap_or(*at);
                         }
                     }
+                    for entry in self.kb_keys.values_mut() {
+                        entry.born = entry.born.checked_add(delta).unwrap_or(entry.born);
+                        if let KeyState::Released { at } = &mut entry.state {
+                            *at = at.checked_add(delta).unwrap_or(*at);
+                        }
+                    }
+                    if let Some(combo) = self.kb_combo.as_mut() {
+                        combo.born = combo.born.checked_add(delta).unwrap_or(combo.born);
+                        if let Some(at) = combo.released_at.as_mut() {
+                            *at = at.checked_add(delta).unwrap_or(*at);
+                        }
+                    }
                 }
                 self.dragging = false;
                 let moved = (self.config.x, self.config.y) != self.drag_start;
@@ -861,7 +1454,7 @@ impl OverlayApp {
                     self.exit_edit_mode();
                 }
             }
-        } else if down && self.can_start_drag(cx, cy) {
+        } else if drag_should_start(prev_down, down, || self.can_start_drag(cx, cy)) {
             self.dragging = true;
             self.drag_offset = (cx - self.config.x, cy - self.config.y);
             self.drag_start = (self.config.x, self.config.y);
@@ -874,15 +1467,158 @@ impl OverlayApp {
 
     /// Whether a drag may start at `(cx, cy)`: in edit mode the whole overlay
     /// area is grabbable (so the user needn't find the small handle, which isn't
-    /// even drawn when idle); otherwise only the handle is.
+    /// even drawn when idle). Keyboard Mode has no handle, so with drag enabled
+    /// the whole board is grabbable too; Keys Mode only accepts the handle.
     fn can_start_drag(&self, cx: i32, cy: i32) -> bool {
+        if self.config.display_mode == DisplayMode::Keyboard
+            && (self.edit_mode || self.config.drag_enabled)
+        {
+            // Only the visible body: the empty strip above it is see-through
+            // and a press there belongs to the window underneath.
+            return self.kb_hit(cx, cy).is_some();
+        }
         if self.edit_mode {
             cx >= self.config.x
-                && cx < self.config.x + CANVAS_W as i32
+                && cx < self.config.x + self.canvas_w as i32
                 && cy >= self.config.y
-                && cy < self.config.y + CANVAS_H as i32
+                && cy < self.config.y + self.canvas_h as i32
         } else {
             self.cursor_on_handle(cx, cy)
+        }
+    }
+
+    /// Whether `(cx, cy)` is on the keyboard's bottom-right resize grip.
+    fn on_resize_grip(&self, cx: i32, cy: i32) -> bool {
+        self.kb_hit(cx, cy) == Some(KbZone::Resize)
+    }
+
+    /// Which part of the keyboard is under the screen point `(cx, cy)`, or
+    /// `None` when it is outside the visible body (or not in Keyboard Mode
+    /// with drag or edit mode on). Folded, only the top bar is visible.
+    fn kb_hit(&self, cx: i32, cy: i32) -> Option<KbZone> {
+        self.kb_hit_canvas((cx - self.config.x) as f32, (cy - self.config.y) as f32)
+    }
+
+    /// Like [`Self::kb_hit`], but with a point in canvas coordinates (pixels
+    /// relative to the window's top-left corner).
+    fn kb_hit_canvas(&self, px: f32, py: f32) -> Option<KbZone> {
+        if self.config.display_mode != DisplayMode::Keyboard
+            || !(self.config.drag_enabled || self.edit_mode)
+        {
+            return None;
+        }
+        let layout = crate::keyboard::resolve(&self.config.keyboard_layout);
+        let m = KeyboardMetrics::new(
+            layout,
+            self.config.keyboard_scale,
+            self.config.keyboard_show_combo,
+        );
+        let p = (px, py);
+        let inside =
+            |(x, y, w, h): (f32, f32, f32, f32)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h;
+        if inside(m.close_rect()) {
+            return Some(KbZone::Close);
+        }
+        if inside(m.minimize_rect()) {
+            return Some(KbZone::Minimize);
+        }
+        for (opt, rect) in KeyLegends::ALL.into_iter().zip(m.legend_option_rects()) {
+            if inside(rect) {
+                return Some(KbZone::Legends(opt));
+            }
+        }
+        if self.battery.is_some() {
+            let pad = 3.0 * m.scale;
+            let (bx, by, bw, bh) = m.battery_rect();
+            if inside((bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad)) {
+                return Some(KbZone::Battery);
+            }
+        }
+        if self.kb_minimized {
+            let (x, y, w, _) = m.ridge_rect();
+            return inside((x, y, w, m.top_ridge_h)).then_some(KbZone::Body);
+        }
+        if inside(m.resize_grip_rect()) {
+            return Some(KbZone::Resize);
+        }
+        inside(m.body_rect()).then_some(KbZone::Body)
+    }
+
+    /// Show a cursor that tells what a press would do at `(cx, cy)`.
+    fn update_cursor(&mut self, cx: i32, cy: i32) {
+        let zone = self.kb_hit(cx, cy);
+        self.apply_cursor(zone);
+    }
+
+    /// Show the cursor for a point in canvas coordinates (from `CursorMoved`).
+    fn update_cursor_canvas(&mut self, px: f32, py: f32) {
+        let zone = self.kb_hit_canvas(px, py);
+        self.apply_cursor(zone);
+    }
+
+    fn apply_cursor(&mut self, zone: Option<KbZone>) {
+        let icon = cursor_for_zone(zone, self.resizing.is_some());
+        if icon != self.cursor_icon {
+            self.cursor_icon = icon;
+            if let Some(w) = &self.window {
+                w.set_cursor(icon);
+            }
+        }
+        self.set_grip_hot(zone == Some(KbZone::Resize) || self.resizing.is_some());
+    }
+
+    /// Light or dim the resize corner's glow, redrawing when it changes.
+    fn set_grip_hot(&mut self, hot: bool) {
+        if hot != self.grip_hot {
+            self.grip_hot = hot;
+            self.last_empty = false;
+            self.request_redraw();
+        }
+    }
+
+    /// Change the keyboard scale live, keeping the top-left corner in place.
+    fn set_keyboard_scale(&mut self, scale: f32) {
+        self.config.keyboard_scale = sanitize_keyboard_scale(scale);
+        let (w, h) = canvas_size_for(&self.config);
+        if (w, h) != (self.canvas_w, self.canvas_h) {
+            self.canvas_w = w;
+            self.canvas_h = h;
+            self.recreate_surfaces();
+        }
+        self.last_empty = false;
+        self.request_redraw();
+    }
+
+    /// Switch the keyboard's legends (Win | Mac | Real) and save the choice.
+    fn set_keyboard_legends(&mut self, legends: KeyLegends) {
+        if self.config.keyboard_legends == legends {
+            return;
+        }
+        self.config.keyboard_legends = legends;
+        self.last_empty = false;
+        self.request_redraw();
+        match crate::config::Config::load_or_default() {
+            Ok(mut cfg) => {
+                cfg.overlay.keyboard_legends = legends;
+                if let Err(e) = cfg.save() {
+                    log::error!("Failed to save keyboard legends: {e}");
+                }
+            }
+            Err(e) => log::error!("Failed to load config to save keyboard legends: {e}"),
+        }
+    }
+
+    /// Save the keyboard scale chosen with the resize grip.
+    fn persist_keyboard_scale(&mut self) {
+        match crate::config::Config::load_or_default() {
+            Ok(mut cfg) => {
+                cfg.overlay.keyboard_scale = self.config.keyboard_scale;
+                match cfg.save() {
+                    Ok(()) => log::info!("Saved keyboard scale {:.2}", self.config.keyboard_scale),
+                    Err(e) => log::error!("Failed to save keyboard scale: {e}"),
+                }
+            }
+            Err(e) => log::error!("Failed to load config to save keyboard scale: {e}"),
         }
     }
 
@@ -893,7 +1629,7 @@ impl OverlayApp {
             return;
         }
         self.edit_mode = true;
-        self.keycaps.clear(); // start the plate on a clean canvas
+        self.clear_active_keys(); // start the plate on a clean canvas
         self.edit_monitors = monitors::enumerate().unwrap_or_default();
         self.set_click_through(false);
         log::info!("Edit position mode: ON");
@@ -907,7 +1643,7 @@ impl OverlayApp {
         }
         self.edit_mode = false;
         self.edit_monitors.clear();
-        self.set_click_through(!self.config.drag_enabled);
+        self.set_click_through(self.effective_click_through());
         log::info!("Edit position mode: OFF");
         self.request_redraw();
     }
@@ -920,6 +1656,141 @@ impl OverlayApp {
                 unsafe { window::apply_overlay_styles(hwnd, click_through) };
             }
         }
+    }
+
+    /// Decide whether the overlay is animating and when the event loop should
+    /// next wake. Keycap animation math uses the drag-frozen clock when a drag
+    /// is active, whereas wakeup deadlines always use `real_now` so a drag
+    /// lasting longer than `FRAME` never schedules `WaitUntil` in the past.
+    /// Follow what the keyboard reports over HID++: its fn lock (the padlock
+    /// on esc; a toggle lights esc and fn for a moment and names the new mode
+    /// in the banner) and the top-row keys
+    /// Logi Options+ handles, which light like any other key.
+    fn poll_keyboard_hidpp(&mut self) {
+        use crate::keyboard::hidpp_key;
+        let now = Instant::now();
+        if self.fn_lock_flash_until.is_some_and(|t| now >= t) {
+            self.fn_lock_flash_until = None;
+            self.release_keyboard(hidpp_key(0), now);
+            self.request_redraw();
+        }
+        let fn_lock = crate::battery::f_keys_standard();
+        if fn_lock != self.fn_lock {
+            // fn+esc toggled it (not the first reading): show the press and,
+            // like Logi Options+, what the top row sends now.
+            if self.fn_lock.is_some() && fn_lock.is_some() && !self.edit_mode {
+                let label = if fn_lock == Some(true) {
+                    "F-Keys"
+                } else {
+                    "Media Keys"
+                };
+                log::debug!("fn lock toggled: {label}");
+                self.press_keyboard(hidpp_key(0), label.to_string(), now);
+                self.fn_lock_flash_until = Some(now + FN_LOCK_FLASH);
+            }
+            self.fn_lock = fn_lock;
+            self.last_empty = false;
+            self.request_redraw();
+        }
+        let held = crate::battery::held_top_row();
+        if held != self.hid_held {
+            for col in 1..15u32 {
+                let bit = 1 << col;
+                match (self.hid_held & bit != 0, held & bit != 0) {
+                    (false, true) if !self.edit_mode => {
+                        self.press_keyboard(hidpp_key(col), String::new(), now);
+                    }
+                    (true, false) => {
+                        self.release_keyboard(hidpp_key(col), now);
+                    }
+                    _ => {}
+                }
+            }
+            self.hid_held = held;
+            self.last_empty = false;
+            self.request_redraw();
+        }
+    }
+
+    fn compute_next_wake(&self, real_now: Instant) -> (bool, Instant) {
+        let anim_now = self.drag_freeze_at.unwrap_or(real_now);
+        let duration = Duration::from_millis(self.config.duration_ms);
+        let fade_in = Duration::from_millis(self.config.fade_in_ms as u64);
+        let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
+        let mut animating = self.dragging;
+        let mut next_wake: Option<Instant> = None;
+
+        if self.config.display_mode == DisplayMode::Keyboard {
+            for entry in self.kb_keys.values() {
+                match entry.state {
+                    KeyState::Held => {
+                        next_wake = earliest(next_wake, entry.born + MAX_HELD);
+                    }
+                    KeyState::Released { at } => {
+                        if anim_now < at + KEYBOARD_KEY_FADE {
+                            animating = true;
+                        }
+                    }
+                }
+            }
+            if self.config.keyboard_show_combo {
+                if let Some(combo) = &self.kb_combo {
+                    match combo.released_at {
+                        None => next_wake = earliest(next_wake, combo.born + MAX_HELD),
+                        Some(rel) => {
+                            let eff_rel = rel.max(combo.born + duration);
+                            if anim_now < eff_rel {
+                                next_wake = earliest(next_wake, eff_rel);
+                            } else if !self.config.keep_until_pushed
+                                && anim_now < eff_rel + fade_out
+                            {
+                                animating = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for kc in &self.keycaps {
+                if anim_now < kc.born + fade_in {
+                    animating = true; // entrance fade-in
+                }
+                match release_effective(kc, duration) {
+                    Some(release) => {
+                        if anim_now < release {
+                            next_wake = earliest(next_wake, release); // dwell -> fade
+                        } else if !self.config.keep_until_pushed && anim_now < release + fade_out {
+                            animating = true; // fading out
+                        }
+                    }
+                    None => next_wake = earliest(next_wake, kc.born + MAX_HELD),
+                }
+            }
+        }
+
+        if animating {
+            return (true, real_now + FRAME);
+        }
+
+        let poll_mouse = self.edit_mode || self.config.drag_enabled;
+        if poll_mouse {
+            next_wake = earliest(next_wake, real_now + POLL_IDLE);
+        }
+        // Wake periodically (even when fully idle) to re-check the monitor
+        // layout and config.toml, so a disconnected monitor or a settings
+        // edit is noticed without further input.
+        next_wake = earliest(next_wake, self.last_monitor_check + MONITOR_POLL);
+        next_wake = earliest(next_wake, self.last_config_check + CONFIG_POLL);
+        if let Some(until) = self.battery_percent_until {
+            next_wake = earliest(next_wake, until);
+        }
+        if let Some(until) = self.fn_lock_flash_until {
+            next_wake = earliest(next_wake, until);
+        }
+        (
+            false,
+            next_wake.expect("monitor/config polls always schedule a wake"),
+        )
     }
 
     /// Whether `(cx, cy)` (virtual-desktop coords) falls on the drag handle.
@@ -952,7 +1823,7 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         // works without a tray (just no clean Quit / pause toggle).
         if self.tray.is_none() {
             let showing = !self.paused.load(Ordering::Relaxed);
-            match Tray::build(showing) {
+            match Tray::build(showing, self.config.display_mode) {
                 Ok(t) => self.tray = Some(t),
                 Err(e) => log::error!("Tray icon unavailable: {e:?}"),
             }
@@ -977,6 +1848,17 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.redraw(),
+            // winit re-applies the last `set_cursor` on every WM_SETCURSOR, so
+            // update it right here instead of waiting for the poll.
+            WindowEvent::CursorMoved { position, .. } => {
+                self.update_cursor_canvas(position.x as f32, position.y as f32);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_icon = CursorIcon::Default;
+                if self.resizing.is_none() {
+                    self.set_grip_hot(false);
+                }
+            }
             _ => {}
         }
     }
@@ -984,29 +1866,72 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, command: RenderCommand) {
         match command {
             RenderCommand::KeyDown {
-                vk_code,
+                key_id,
                 text,
                 timestamp,
                 modifiers,
             } => {
                 // While repositioning, swallow keystrokes so only the plate shows.
-                if !self.edit_mode {
-                    self.press(vk_code, text, timestamp, modifiers);
+                if !self.edit_mode && self.press(key_id, text, timestamp, modifiers) {
                     self.request_redraw();
                 }
             }
-            RenderCommand::KeyUp { vk_code, timestamp } => {
-                if !self.edit_mode {
-                    self.release(vk_code, timestamp);
+            RenderCommand::KeyUp { key_id, timestamp } => {
+                if !self.edit_mode && self.release(key_id, timestamp) {
                     self.request_redraw();
                 }
             }
+            // `about_to_wait` runs next and reads what changed.
+            RenderCommand::Wake => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let now = self.effective_now();
-        self.prune(now);
+        let pruned = self.prune(self.effective_now());
+
+        // Keep the tracked Caps Lock state honest (it drives the LED and the
+        // letter case of labels) by checking it against Windows every second.
+        if self.last_caps_resync.elapsed() >= CAPS_RESYNC_EVERY {
+            self.last_caps_resync = Instant::now();
+            crate::hook::resync_caps_lock();
+        }
+
+        // Mirror the Caps Lock LED. A toggle arrives with a key event, which
+        // wakes the loop, and a resync lands within a poll, so checking here
+        // is enough.
+        // Keyboard battery: the reader thread starts with Keyboard Mode and
+        // publishes changes; redraw when it moves.
+        if self.config.display_mode == DisplayMode::Keyboard {
+            crate::battery::ensure_started();
+            let battery = crate::battery::current();
+            let channel = crate::battery::current_channel();
+            if battery != self.battery || channel != self.channel {
+                self.battery = battery;
+                self.channel = channel;
+                self.last_empty = false;
+                self.request_redraw();
+            }
+            self.poll_keyboard_hidpp();
+        }
+
+        if self.config.display_mode == DisplayMode::Keyboard {
+            let caps = crate::hook::caps_lock_on();
+            if caps != self.caps_on {
+                log::debug!("caps lock led: {caps}");
+                self.caps_on = caps;
+                self.request_redraw();
+            }
+        }
+
+        // Hide the battery percentage once its time is up.
+        if self
+            .battery_percent_until
+            .is_some_and(|t| Instant::now() >= t)
+        {
+            self.battery_percent_until = None;
+            self.last_empty = false;
+            self.request_redraw();
+        }
 
         // React to tray menu clicks (Quit / pause toggle).
         self.poll_tray(event_loop);
@@ -1021,65 +1946,225 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         self.poll_config();
 
         // Drive dragging by polling the mouse (reliable regardless of focus).
-        // Active when drag is enabled, and always in edit mode (grab anywhere).
-        if self.config.drag_enabled || self.edit_mode {
+        // Active when drag is enabled (any mode), and always in edit mode.
+        let poll_mouse = self.edit_mode || self.config.drag_enabled;
+        if poll_mouse {
             self.poll_drag();
+        } else {
+            self.prev_left_down = false;
+        }
+        if self.quit_requested {
+            log::info!("Keyboard: cerrar (X)");
+            event_loop.exit();
+            return;
         }
         // Escape leaves edit mode (when not mid-drag) without repositioning.
         if self.edit_mode && !self.dragging && unsafe { window::escape_down() } {
             self.exit_edit_mode();
         }
 
-        // A drag or any fading keycap needs ~60fps ticks; otherwise we wake only
-        // at the next state transition (dwell→fade / held safety timeout), plus a
-        // slow poll while drag is enabled so a click can start a drag.
-        let duration = Duration::from_millis(self.config.duration_ms);
-        let fade_in = Duration::from_millis(self.config.fade_in_ms as u64);
-        let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
-        let mut animating = self.dragging;
-        let mut next_wake: Option<Instant> = None;
-        for kc in &self.keycaps {
-            if now < kc.born + fade_in {
-                animating = true; // entrance fade-in
-            }
-            match release_effective(kc, duration) {
-                Some(release) => {
-                    if now < release {
-                        next_wake = earliest(next_wake, release); // dwell -> fade
-                    } else if !self.config.keep_until_pushed && now < release + fade_out {
-                        animating = true; // fading out
-                    }
-                }
-                None => next_wake = earliest(next_wake, kc.born + MAX_HELD),
-            }
-        }
+        // Schedule wakeups against the real clock (`Instant::now()`) while
+        // keeping keycap animations on the drag-frozen clock, so a drag longer
+        // than `FRAME` doesn't spin the event loop at 100% CPU.
+        let real_now = Instant::now();
+        let (animating, wake_at) = self.compute_next_wake(real_now);
 
-        // Present the idle frame (handle, or transparent) once when nothing moves.
-        // Skipped in edit mode, which manages its own (static) plate redraws.
-        if !animating && self.keycaps.is_empty() && !self.last_empty && !self.edit_mode {
+        let is_idle = match self.config.display_mode {
+            DisplayMode::Keys => self.keycaps.is_empty(),
+            DisplayMode::Keyboard => self.kb_keys.is_empty() && self.kb_combo.is_none(),
+        };
+
+        // Present a single final frame whenever a fade completes (`pruned`) or
+        // the overlay transitions to idle, then stop redrawing completely.
+        if !self.edit_mode && (pruned || (!animating && is_idle && !self.last_empty)) {
             self.request_redraw();
         }
 
-        if animating {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + FRAME));
-            // While dragging, poll_drag already requested any needed redraw.
-            if !self.dragging {
-                self.request_redraw();
-            }
-        } else {
-            if self.config.drag_enabled || self.edit_mode {
-                next_wake = earliest(next_wake, now + POLL_IDLE);
-            }
-            // Wake periodically (even when fully idle) to re-check the monitor
-            // layout and config.toml, so a disconnected monitor or a settings
-            // edit is noticed without further input.
-            next_wake = earliest(next_wake, self.last_monitor_check + MONITOR_POLL);
-            next_wake = earliest(next_wake, self.last_config_check + CONFIG_POLL);
-            match next_wake {
-                Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
-                None => event_loop.set_control_flow(ControlFlow::Wait),
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
+        // While dragging, poll_drag already requested any needed redraw.
+        if animating && !self.dragging {
+            self.request_redraw();
+        }
+    }
+}
+
+/// Rename the modifiers of a combination label (`"Ctrl+Alt+T"`) to the Mac
+/// legends printed on the same physical keys: the key that sends Alt is
+/// `command`, the one that sends Win is `option`. Other text is unchanged.
+fn mac_combo_text(text: &str) -> String {
+    const NAMES: [(&str, &str); 3] = [("Ctrl", "Control"), ("Alt", "Command"), ("Win", "Option")];
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut rest = text;
+    'prefixes: loop {
+        for (from, to) in NAMES {
+            if let Some(after) = rest.strip_prefix(from) {
+                if after.is_empty() {
+                    out.push_str(to);
+                    return out;
+                }
+                if let Some(after) = after.strip_prefix('+') {
+                    out.push_str(to);
+                    out.push('+');
+                    rest = after;
+                    continue 'prefixes;
+                }
             }
         }
+        if let Some(after) = rest.strip_prefix("Shift+") {
+            out.push_str("Shift+");
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Interactive parts of the keyboard in [`DisplayMode::Keyboard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KbZone {
+    /// Top bar or chassis: press to move.
+    Body,
+    /// Bottom-right grip: press to resize.
+    Resize,
+    /// Dash on the top bar: click to fold or unfold.
+    Minimize,
+    /// Option of the Win | Mac | Real selector: click to pick those legends.
+    Legends(KeyLegends),
+    /// X on the top bar: click to close KeyCast.
+    Close,
+    /// Battery icon on the top bar: click to show or hide its percentage.
+    Battery,
+}
+
+/// Cursor that tells what a press on `zone` would do; a resize in progress
+/// keeps the resize cursor wherever the pointer is.
+fn cursor_for_zone(zone: Option<KbZone>, resizing: bool) -> CursorIcon {
+    if resizing {
+        return CursorIcon::NwseResize;
+    }
+    match zone {
+        Some(KbZone::Resize) => CursorIcon::NwseResize,
+        Some(KbZone::Minimize | KbZone::Legends(_) | KbZone::Close | KbZone::Battery) => {
+            CursorIcon::Pointer
+        }
+        Some(KbZone::Body) => CursorIcon::Move,
+        None => CursorIcon::Default,
+    }
+}
+
+#[cfg(test)]
+mod cursor_for_zone_tests {
+    use super::*;
+
+    #[test]
+    fn zones_map_to_cursors() {
+        assert_eq!(
+            cursor_for_zone(Some(KbZone::Close), false),
+            CursorIcon::Pointer
+        );
+        assert_eq!(
+            cursor_for_zone(Some(KbZone::Battery), false),
+            CursorIcon::Pointer
+        );
+        assert_eq!(cursor_for_zone(Some(KbZone::Body), false), CursorIcon::Move);
+        assert_eq!(
+            cursor_for_zone(Some(KbZone::Resize), false),
+            CursorIcon::NwseResize
+        );
+        assert_eq!(cursor_for_zone(None, false), CursorIcon::Default);
+        assert_eq!(cursor_for_zone(None, true), CursorIcon::NwseResize);
+    }
+}
+
+/// How long a click on the battery keeps its percentage visible.
+const BATTERY_PERCENT_SHOW: Duration = Duration::from_secs(5);
+
+/// How long esc and fn stay lit when fn+esc toggles the fn lock.
+const FN_LOCK_FLASH: Duration = Duration::from_millis(250);
+
+/// Key under which the `fn` key is lit alongside `key_id` (see
+/// [`crate::keyboard::implies_fn`]), released with it.
+fn fn_companion(key_id: KeyId) -> KeyId {
+    (key_id.0 | 0x8000_0000, key_id.1)
+}
+
+/// Toggle a timed display: if it is showing at `now`, hide it (`None`);
+/// otherwise show it until `now + dur`.
+fn toggle_until(current: Option<Instant>, now: Instant, dur: Duration) -> Option<Instant> {
+    match current {
+        Some(t) if now < t => None,
+        _ => Some(now + dur),
+    }
+}
+
+#[cfg(test)]
+mod toggle_until_tests {
+    use super::*;
+
+    #[test]
+    fn toggles_and_expires() {
+        let now = Instant::now();
+        let d = Duration::from_secs(5);
+        let on = toggle_until(None, now, d);
+        assert_eq!(on, Some(now + d));
+        assert_eq!(toggle_until(on, now + Duration::from_secs(1), d), None);
+        let later = now + Duration::from_secs(6);
+        assert_eq!(toggle_until(on, later, d), Some(later + d));
+    }
+}
+
+/// Scale that makes the keyboard follow the cursor while resizing: the
+/// distance from the left edge grows in proportion to the scale. Rounded to
+/// 0.01 and clamped to the allowed range.
+fn resize_scale(start_scale: f32, start_dx: i32, dx: i32) -> f32 {
+    let raw = start_scale * dx.max(1) as f32 / start_dx.max(1) as f32;
+    sanitize_keyboard_scale((raw * 100.0).round() / 100.0)
+}
+
+/// A drag starts only on the left button's up→down transition while the cursor
+/// is over a valid zone (`in_zone` is evaluated lazily, only on that edge).
+fn drag_should_start(prev_down: bool, down: bool, in_zone: impl FnOnce() -> bool) -> bool {
+    !prev_down && down && in_zone()
+}
+
+#[cfg(test)]
+mod drag_transition_tests {
+    use super::drag_should_start;
+
+    #[test]
+    fn mac_combo_text_renames_modifier_prefixes_only() {
+        use super::mac_combo_text;
+        assert_eq!(mac_combo_text("Ctrl+Shift+T"), "Control+Shift+T");
+        assert_eq!(mac_combo_text("Alt+Tab"), "Command+Tab");
+        assert_eq!(mac_combo_text("Win+Shift+S"), "Option+Shift+S");
+        assert_eq!(mac_combo_text("Ctrl+Alt+Del"), "Control+Command+Del");
+        assert_eq!(mac_combo_text("Ctrl++"), "Control++");
+        assert_eq!(mac_combo_text("Alt"), "Command");
+        assert_eq!(mac_combo_text("a"), "a");
+        assert_eq!(mac_combo_text("Altitude"), "Altitude");
+        assert_eq!(mac_combo_text("Shift+Ctrl+A"), "Shift+Control+A");
+    }
+
+    #[test]
+    fn resize_scale_follows_cursor_and_clamps() {
+        use super::resize_scale;
+        assert!((resize_scale(1.0, 400, 600) - 1.5).abs() < 1e-6);
+        assert!((resize_scale(1.0, 400, 200) - 0.5).abs() < 1e-6);
+        assert!((resize_scale(1.0, 400, 1200) - 3.0).abs() < 1e-6);
+        assert!((resize_scale(1.0, 400, 4000) - 4.0).abs() < 1e-6);
+        assert!((resize_scale(1.0, 400, 10) - 0.5).abs() < 1e-6);
+        assert!((resize_scale(1.2, 0, 0) - 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn starts_only_on_press_edge_inside_zone() {
+        assert!(drag_should_start(false, true, || true));
+        assert!(!drag_should_start(true, true, || true)); // held from elsewhere
+        assert!(!drag_should_start(false, true, || false)); // outside zone
+        assert!(!drag_should_start(false, false, || true));
+        assert!(!drag_should_start(true, false, || true));
     }
 }
 
@@ -1186,11 +2271,36 @@ fn short_monitor_name(id: &str) -> String {
     id.rsplit('\\').next().unwrap_or(id).to_string()
 }
 
+/// Opacity of the combination banner above the on-screen keyboard.
+fn kb_combo_opacity(
+    combo: &KbCombo,
+    now: Instant,
+    duration: Duration,
+    fade_out: Duration,
+    keep_until_pushed: bool,
+) -> f32 {
+    let Some(rel) = combo.released_at else {
+        return 1.0;
+    };
+    let eff_rel = rel.max(combo.born + duration);
+    if now < eff_rel || keep_until_pushed {
+        1.0
+    } else {
+        1.0 - linear_progress(eff_rel, now, fade_out)
+    }
+}
+
 /// Text for the edit-position plate: the overlay's live top-left position plus
 /// the short name of the monitor its center sits on (or an em-dash if unknown).
-fn edit_plate_text(x: i32, y: i32, monitors: &[monitors::Monitor]) -> String {
-    let cx = x + CANVAS_W as i32 / 2;
-    let cy = y + CANVAS_H as i32 / 2;
+fn edit_plate_text(
+    x: i32,
+    y: i32,
+    canvas_w: u32,
+    canvas_h: u32,
+    monitors: &[monitors::Monitor],
+) -> String {
+    let cx = x + canvas_w as i32 / 2;
+    let cy = y + canvas_h as i32 / 2;
     let mon = monitors::monitor_at(monitors, cx, cy)
         .map(|m| short_monitor_name(&m.id))
         .unwrap_or_else(|| "\u{2014}".to_string());
@@ -1245,8 +2355,10 @@ mod tests {
     use super::*;
     use crate::config::OverlayConfig;
 
-    const VK_A: u32 = 0x41;
-    const VK_B: u32 = 0x42;
+    const KEY_A: KeyId = (0x41, 0);
+    const KEY_B: KeyId = (0x42, 0);
+    const KEY_CTRL: KeyId = (0x11, 0);
+    const KEY_S: KeyId = (0x41 + 18, 0);
 
     // Default config has count_taps = true and max_keys = 8.
     fn app() -> OverlayApp {
@@ -1264,8 +2376,29 @@ mod tests {
             HotkeysConfig::default(),
             paused,
             filter,
-            Arc::new(LabelOptions::new(crate::config::LabelMode::Result, false)),
+            Arc::new(LabelOptions::new(
+                crate::config::LabelMode::Result,
+                false,
+                DisplayMode::Keys,
+            )),
+            Telemetry::from_config(&crate::config::TelemetryConfig::default(), PathBuf::new()),
         )
+    }
+
+    #[test]
+    fn drag_wake_uses_real_clock_not_frozen_clock() {
+        let mut app = app();
+        let drag_start = Instant::now();
+        app.dragging = true;
+        app.drag_freeze_at = Some(drag_start);
+
+        // After 500ms of dragging, `drag_freeze_at + FRAME` is far in the past;
+        // the next wake must be scheduled from `real_now` instead.
+        let real_now = drag_start + Duration::from_millis(500);
+        let (animating, wake_at) = app.compute_next_wake(real_now);
+        assert!(animating);
+        assert_eq!(wake_at, real_now + FRAME);
+        assert!(wake_at > real_now);
     }
 
     fn no_mods() -> Modifiers {
@@ -1283,9 +2416,9 @@ mod tests {
     fn consecutive_taps_coalesce_into_counter() {
         let mut app = app();
         let t = Instant::now();
-        app.press(VK_A, "a".into(), t, no_mods());
-        app.release(VK_A, t);
-        app.press(VK_A, "a".into(), t, no_mods()); // same key again, within the tap window
+        app.press(KEY_A, "a".into(), t, no_mods());
+        app.release(KEY_A, t);
+        app.press(KEY_A, "a".into(), t, no_mods()); // same key again, within the tap window
 
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().repeats, 2);
@@ -1295,14 +2428,14 @@ mod tests {
     fn a_different_key_resets_the_counter() {
         let mut app = app();
         let t = Instant::now();
-        app.press(VK_A, "a".into(), t, no_mods());
-        app.release(VK_A, t);
-        app.press(VK_B, "b".into(), t, no_mods()); // another key in between
-        app.release(VK_B, t);
-        app.press(VK_A, "a".into(), t, no_mods()); // back to A must NOT continue A's count
+        app.press(KEY_A, "a".into(), t, no_mods());
+        app.release(KEY_A, t);
+        app.press(KEY_B, "b".into(), t, no_mods()); // another key in between
+        app.release(KEY_B, t);
+        app.press(KEY_A, "a".into(), t, no_mods()); // back to A must NOT continue A's count
 
         let last = app.keycaps.back().unwrap();
-        assert_eq!(last.vk, VK_A);
+        assert_eq!(last.key_id, KEY_A);
         assert_eq!(
             last.repeats, 1,
             "counter must reset once a different key is pressed"
@@ -1313,11 +2446,47 @@ mod tests {
     fn autorepeat_while_held_does_not_stack() {
         let mut app = app();
         let t = Instant::now();
-        app.press(VK_A, "a".into(), t, no_mods());
-        app.press(VK_A, "a".into(), t, no_mods()); // OS auto-repeat while still held
+        app.press(KEY_A, "a".into(), t, no_mods());
+        app.press(KEY_A, "a".into(), t, no_mods()); // OS auto-repeat while still held
 
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().repeats, 1);
+    }
+
+    #[test]
+    fn vk_ff_keys_with_different_scancodes_do_not_collide() {
+        let mut app = app();
+        let t = Instant::now();
+        let fn_key = crate::events::key_id(0xFF, 0);
+        let mic_key = crate::events::key_id(0xFF, 0x63);
+
+        // Hold Fn and press Mic: both must appear as distinct keycaps.
+        app.press(fn_key, "Fn".into(), t, no_mods());
+        app.press(mic_key, "Mic".into(), t, no_mods());
+        assert_eq!(app.keycaps.len(), 2);
+        assert_eq!(app.keycaps[0].text, "Fn");
+        assert_eq!(app.keycaps[1].text, "Mic");
+
+        // Releasing Mic must only release Mic and leave Fn held.
+        app.release(mic_key, t);
+        assert!(matches!(app.keycaps[0].state, KeyState::Held));
+        assert!(matches!(app.keycaps[1].state, KeyState::Released { .. }));
+
+        // Releasing Fn then releases Fn.
+        app.release(fn_key, t);
+        assert!(matches!(app.keycaps[0].state, KeyState::Released { .. }));
+    }
+
+    #[test]
+    fn vk_ff_release_with_zero_scan_falls_back_to_held_ff() {
+        let mut app = app();
+        let t = Instant::now();
+        let mic_key = crate::events::key_id(0xFF, 0x63);
+
+        app.press(mic_key, "Mic".into(), t, no_mods());
+        // If a driver sends KeyUp (0xFF, 0) while only Mic is held, release Mic.
+        app.release((0xFF, 0), t);
+        assert!(matches!(app.keycaps[0].state, KeyState::Released { .. }));
     }
 
     #[test]
@@ -1327,10 +2496,10 @@ mod tests {
         let t = Instant::now();
         // Press Ctrl (shows as a held keycap because Modifiers state at the
         // time of the press contains ctrl).
-        app.press(0x11, "Ctrl".into(), t, ctrl());
+        app.press(KEY_CTRL, "Ctrl".into(), t, ctrl());
         // Now press 'S' while Ctrl is still held. With coalesce on, the Ctrl
         // keycap should be replaced by "Ctrl+S" instead of a new keycap added.
-        app.press(VK_A + 18, "Ctrl+S".into(), t, ctrl()); // 0x41 + 18 = 'S'
+        app.press(KEY_S, "Ctrl+S".into(), t, ctrl());
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().text, "Ctrl+S");
     }
@@ -1340,8 +2509,8 @@ mod tests {
         let mut app = app();
         app.config.coalesce_modifiers = false;
         let t = Instant::now();
-        app.press(0x11, "Ctrl".into(), t, ctrl());
-        app.press(VK_A + 18, "Ctrl+S".into(), t, ctrl());
+        app.press(KEY_CTRL, "Ctrl".into(), t, ctrl());
+        app.press(KEY_S, "Ctrl+S".into(), t, ctrl());
         assert_eq!(app.keycaps.len(), 2, "default behavior must keep stacking");
     }
 
@@ -1364,7 +2533,7 @@ mod tests {
 
     #[test]
     fn edit_plate_text_names_the_monitor_under_the_overlay() {
-        let text = edit_plate_text(100, 100, &one_monitor());
+        let text = edit_plate_text(100, 100, KEYS_CANVAS_W, KEYS_CANVAS_H, &one_monitor());
         assert!(text.starts_with("(100, 100)"), "got {text:?}");
         assert!(text.contains("DISPLAY1"), "got {text:?}");
         assert!(text.ends_with("Esc"), "got {text:?}");
@@ -1373,8 +2542,154 @@ mod tests {
     #[test]
     fn edit_plate_text_handles_no_monitor_match() {
         // Off every monitor: still produces coords + the instruction, no panic.
-        let text = edit_plate_text(10_000, 10_000, &[]);
+        let text = edit_plate_text(10_000, 10_000, KEYS_CANVAS_W, KEYS_CANVAS_H, &[]);
         assert!(text.starts_with("(10000, 10000)"), "got {text:?}");
         assert!(text.ends_with("Esc"), "got {text:?}");
+    }
+
+    #[test]
+    fn canvas_size_depends_on_mode_scale_and_combo_strip() {
+        let mut cfg = OverlayConfig::default();
+        assert_eq!(cfg.display_mode, DisplayMode::Keys);
+        assert_eq!(canvas_size_for(&cfg), (KEYS_CANVAS_W, KEYS_CANVAS_H));
+
+        // Keys mode ignores keyboard scale/combo settings.
+        cfg.keyboard_scale = 1.8;
+        cfg.keyboard_show_combo = false;
+        assert_eq!(canvas_size_for(&cfg), (KEYS_CANVAS_W, KEYS_CANVAS_H));
+
+        // Keyboard mode scales monotonically and clamps out-of-range values.
+        cfg.display_mode = DisplayMode::Keyboard;
+        cfg.keyboard_show_combo = true;
+
+        cfg.keyboard_scale = 0.5;
+        let s05 = canvas_size_for(&cfg);
+        cfg.keyboard_scale = 1.0;
+        let s10 = canvas_size_for(&cfg);
+        cfg.keyboard_scale = 2.0;
+        let s20 = canvas_size_for(&cfg);
+
+        assert!(s05.0 < s10.0 && s10.0 < s20.0);
+        assert!(s05.1 < s10.1 && s10.1 < s20.1);
+
+        cfg.keyboard_scale = 0.05;
+        assert_eq!(
+            canvas_size_for(&cfg),
+            s05,
+            "below-min scale must clamp to 0.5"
+        );
+        cfg.keyboard_scale = crate::config::KEYBOARD_SCALE_MAX;
+        let smax = canvas_size_for(&cfg);
+        assert!(s20.0 < smax.0 && s20.1 < smax.1);
+        cfg.keyboard_scale = 9.0;
+        assert_eq!(
+            canvas_size_for(&cfg),
+            smax,
+            "above-max scale must clamp to KEYBOARD_SCALE_MAX"
+        );
+        cfg.keyboard_scale = f32::NAN;
+        assert_eq!(
+            canvas_size_for(&cfg),
+            s10,
+            "NaN scale must fall back to 1.0"
+        );
+
+        // Hiding the combo banner keeps width unchanged and shrinks height.
+        cfg.keyboard_scale = 1.0;
+        cfg.keyboard_show_combo = false;
+        let s10_no_combo = canvas_size_for(&cfg);
+        assert_eq!(s10_no_combo.0, s10.0);
+        assert!(s10_no_combo.1 < s10.1);
+    }
+
+    #[test]
+    fn keyboard_mode_illuminates_chords_fades_and_ignores_firmware_and_filtered_keys() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        let mut app = app();
+        app.config.display_mode = DisplayMode::Keyboard;
+        let t = Instant::now();
+
+        let lctrl = crate::keyboard::vk(VK_LCONTROL);
+        let lshift = crate::keyboard::vk(VK_LSHIFT);
+        let key_t = crate::keyboard::vk(b'T' as u16);
+
+        // Firmware keys (fn and F1..F5) never illuminate on the keyboard.
+        for fw in [
+            (0xFF, 0),
+            crate::keyboard::vk(VK_F1),
+            crate::keyboard::vk(VK_F2),
+            crate::keyboard::vk(VK_F3),
+            crate::keyboard::vk(VK_F4),
+            crate::keyboard::vk(VK_F5),
+        ] {
+            app.press(fw, String::new(), t, no_mods());
+        }
+        assert!(
+            app.kb_keys.is_empty(),
+            "fn and F1..F5 must never illuminate"
+        );
+
+        // Unmatched KeyUp (e.g. a press discarded by the privacy filter) is a no-op.
+        assert!(!app.release(KEY_A, t));
+        assert!(app.kb_keys.is_empty());
+
+        // Press Ctrl + Shift + T simultaneously: all three keys stay lit, and
+        // the combo banner reflects "Ctrl+Shift+T".
+        assert!(app.press(lctrl, "Ctrl".into(), t, ctrl()));
+        assert!(app.press(lshift, "Shift".into(), t, ctrl()));
+        assert!(app.press(key_t, "Ctrl+Shift+T".into(), t, ctrl()));
+        assert_eq!(app.kb_keys.len(), 3);
+        assert_eq!(
+            app.kb_combo.as_ref().map(|c| c.text.as_str()),
+            Some("Ctrl+Shift+T")
+        );
+
+        // Steadily held keys must not spin at 60 fps.
+        let (animating_held, _) = app.compute_next_wake(t + Duration::from_millis(20));
+        assert!(!animating_held, "steady hold must not animate at 60 fps");
+
+        // Release T: animates during its ~120ms fade, then gets pruned while
+        // Ctrl and Shift remain held.
+        let t_rel = t + Duration::from_millis(100);
+        assert!(app.release(key_t, t_rel));
+        let (animating_fade, _) = app.compute_next_wake(t_rel + Duration::from_millis(50));
+        assert!(
+            animating_fade,
+            "released key must animate during 120ms fade"
+        );
+
+        assert!(app.prune(t_rel + KEYBOARD_KEY_FADE + Duration::from_millis(5)));
+        assert_eq!(app.kb_keys.len(), 2);
+        assert!(!app.kb_keys.contains_key(&key_t));
+
+        // Pause / clear immediately extinguishes all held keys and the combo banner.
+        app.clear_active_keys();
+        assert!(app.kb_keys.is_empty());
+        assert!(app.kb_combo.is_none());
+        let (animating_idle, _) = app.compute_next_wake(t_rel + Duration::from_millis(300));
+        assert!(!animating_idle, "idle keyboard must not wake at 60 fps");
+    }
+
+    #[test]
+    fn keyboard_mode_auto_releases_stuck_keys_after_max_held() {
+        let mut app = app();
+        app.config.display_mode = DisplayMode::Keyboard;
+        let t = Instant::now();
+
+        app.press(KEY_A, "a".into(), t, no_mods());
+        assert!(matches!(app.kb_keys[&KEY_A].state, KeyState::Held));
+
+        // At MAX_HELD the stuck key auto-transitions to Released.
+        let at_max = t + MAX_HELD;
+        assert!(app.prune(at_max));
+        assert!(matches!(
+            app.kb_keys[&KEY_A].state,
+            KeyState::Released { .. }
+        ));
+
+        // After the 120ms release fade, the entry is pruned completely.
+        assert!(app.prune(at_max + KEYBOARD_KEY_FADE + Duration::from_millis(1)));
+        assert!(app.kb_keys.is_empty());
     }
 }

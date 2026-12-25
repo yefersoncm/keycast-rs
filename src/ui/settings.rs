@@ -9,11 +9,15 @@
 //! Layout: a single scrollable column of sections with **autosave** — edits are
 //! written back to `config.toml` shortly after they settle, with no Save button.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::config::{Anchor, Config, LabelMode};
+use crate::config::{
+    Anchor, Config, DisplayMode, KeyLegends, LabelMode, OverlayConfig, KEYBOARD_SCALE_MAX,
+    KEYBOARD_SCALE_MIN,
+};
 use crate::filter::{AppRule, FilterMode, SmartAction};
 use crate::monitors::{self, Monitor};
 
@@ -96,14 +100,58 @@ impl Section {
     }
 }
 
+/// Snapshot of the four overlay-position fields that the overlay process may
+/// update on disk (via `persist_position`) while Settings is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PositionFields {
+    x: i32,
+    y: i32,
+    grid_cell: u8,
+    monitor_id: String,
+}
+
+impl PositionFields {
+    fn from_overlay(o: &OverlayConfig) -> Self {
+        Self {
+            x: o.x,
+            y: o.y,
+            grid_cell: o.grid_cell,
+            monitor_id: o.monitor_id.clone(),
+        }
+    }
+}
+
+/// Tracks which of the four overlay-position fields the user explicitly edited
+/// in this Settings session. Unedited fields are re-read from disk on save so
+/// drags performed while Settings is open are never overwritten.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PositionEdits {
+    x: bool,
+    y: bool,
+    grid_cell: bool,
+    monitor_id: bool,
+}
+
 struct SettingsApp {
     config: Config,
     /// Monitors connected when the window opened, for the monitor picker.
     monitors: Vec<Monitor>,
     /// Styles available to choose from: (id, display name).
     styles: Vec<(&'static str, &'static str)>,
-    /// Serialized form of the last state we observed, to detect edits.
+    /// Serialized form of the last persisted state (or initial loaded state).
+    /// Updated only after a successful write so failed saves retry cleanly.
     last_serialized: String,
+    /// Serialized form of the most recently observed UI state, used to reset
+    /// the debounce timer while edits are actively arriving.
+    last_observed: String,
+    /// Overlay-position fields as of the last successfully saved state, used
+    /// to detect user edits without confusing disk-merged values for edits.
+    last_position: PositionFields,
+    /// Which overlay-position fields were edited in this Settings session.
+    position_edits: PositionEdits,
+    /// Optional override for the config file path (used by unit tests; `None`
+    /// resolves `Config::path()` on each save).
+    save_path: Option<PathBuf>,
     /// True while there are unsaved edits waiting out the debounce window.
     dirty: bool,
     /// When the most recent edit happened (drives the debounce).
@@ -128,11 +176,17 @@ impl SettingsApp {
             .map(|s| (s.id(), s.display_name()))
             .collect();
         let last_serialized = toml::to_string_pretty(&config).unwrap_or_default();
+        let last_observed = last_serialized.clone();
+        let last_position = PositionFields::from_overlay(&config.overlay);
         Self {
             config,
             monitors,
             styles,
             last_serialized,
+            last_observed,
+            last_position,
+            position_edits: PositionEdits::default(),
+            save_path: None,
             dirty: false,
             last_edit: Instant::now(),
             status: "Sin cambios".into(),
@@ -312,7 +366,7 @@ impl SettingsApp {
     }
 
     /// Opt-in, privacy-first telemetry controls. Everything is off by default.
-    /// Changes apply on the next launch (telemetry is initialized at startup).
+    /// Changes apply live when the overlay reloads `config.toml`.
     fn telemetry_group(&mut self, ui: &mut egui::Ui) {
         let t = &mut self.config.telemetry;
 
@@ -375,7 +429,7 @@ impl SettingsApp {
         if !t.install_id.is_empty() {
             let short: String = t.install_id.chars().take(8).collect();
             ui.label(
-                egui::RichText::new(format!("ID anónimo: {short}…  ·  se aplica al reiniciar"))
+                egui::RichText::new(format!("ID anónimo: {short}…  ·  se aplica al instante"))
                     .weak(),
             );
         }
@@ -397,24 +451,87 @@ impl SettingsApp {
             ui.label("Borrar overlay:");
             ui.text_edit_singleline(&mut self.config.hotkeys.clear_overlay);
         });
+        ui.horizontal(|ui| {
+            ui.label("Teclas sueltas / Teclado:");
+            ui.text_edit_singleline(&mut self.config.hotkeys.toggle_display_mode);
+        });
+    }
+
+    /// Record any user edits made to the four overlay-position fields relative
+    /// to the last successfully saved baseline.
+    fn record_position_edits(&mut self) {
+        let o = &self.config.overlay;
+        self.position_edits = PositionEdits {
+            x: o.x != self.last_position.x,
+            y: o.y != self.last_position.y,
+            grid_cell: o.grid_cell != self.last_position.grid_cell,
+            monitor_id: o.monitor_id != self.last_position.monitor_id,
+        };
+    }
+
+    /// Persist `self.config` immediately, re-reading any unedited overlay
+    /// position fields from disk first so drags persisted by the overlay
+    /// process aren't clobbered.
+    fn save_now(&mut self) {
+        self.record_position_edits();
+        let path = match &self.save_path {
+            Some(p) => Ok(p.clone()),
+            None => Config::path(),
+        };
+        match path.and_then(|p| {
+            save_config_preserving_position(
+                &mut self.config,
+                &mut self.last_position,
+                &mut self.last_serialized,
+                &mut self.position_edits,
+                &p,
+            )
+        }) {
+            Ok(()) => {
+                self.last_observed = self.last_serialized.clone();
+                self.dirty = false;
+                self.status = "Guardado ✓".into();
+            }
+            Err(e) => {
+                self.dirty = true;
+                self.last_edit = Instant::now();
+                self.status = format!("Error al guardar: {e}");
+            }
+        }
+    }
+
+    /// Flush any pending edits immediately (used on window exit so closing
+    /// within the debounce window doesn't lose changes).
+    fn flush_pending_save(&mut self) {
+        self.record_position_edits();
+        let current = toml::to_string_pretty(&self.config).unwrap_or_default();
+        self.dirty = current != self.last_serialized;
+        if self.dirty {
+            self.save_now();
+        }
     }
 
     /// Detect edits and autosave after the debounce window.
     fn autosave(&mut self, ctx: &egui::Context) {
+        self.record_position_edits();
         let current = toml::to_string_pretty(&self.config).unwrap_or_default();
-        if current != self.last_serialized {
-            self.last_serialized = current;
-            self.dirty = true;
-            self.last_edit = Instant::now();
-            self.status = "Editando…".into();
+        if current != self.last_observed {
+            self.dirty = current != self.last_serialized;
+            self.last_observed = current;
+            if self.dirty {
+                self.last_edit = Instant::now();
+                self.status = "Editando…".into();
+            } else {
+                self.status = "Sin cambios".into();
+            }
         }
         if self.dirty {
             if self.last_edit.elapsed() >= SAVE_DEBOUNCE {
-                match self.config.save() {
-                    Ok(()) => self.status = "Guardado ✓".into(),
-                    Err(e) => self.status = format!("Error al guardar: {e}"),
+                self.save_now();
+                if self.dirty {
+                    // Retry after the debounce interval if the write failed.
+                    ctx.request_repaint_after(SAVE_DEBOUNCE);
                 }
-                self.dirty = false;
             } else {
                 // Wake again so the save fires even without further interaction.
                 ctx.request_repaint_after(SAVE_DEBOUNCE);
@@ -469,6 +586,10 @@ impl eframe::App for SettingsApp {
         });
 
         self.autosave(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_pending_save();
     }
 }
 
@@ -555,59 +676,136 @@ impl SettingsApp {
         }
     }
 
-    /// Appearance panel: style + sizing + animation + theme — same controls as
-    /// `appearance_section`, grouped under stronger labels for the sidebar layout.
+    /// Appearance panel: display mode (loose keycaps vs. full keyboard),
+    /// style/layout, sizing, animation, and theme colors.
     fn appearance_panel(&mut self, ui: &mut egui::Ui) {
-        let current_style = self
-            .styles
-            .iter()
-            .find(|(id, _)| *id == self.config.overlay.style)
-            .map(|(_, name)| *name)
-            .unwrap_or("keycap");
-        egui::ComboBox::from_label("Estilo")
-            .selected_text(current_style)
-            .show_ui(ui, |ui| {
-                for (id, name) in &self.styles {
-                    ui.selectable_value(&mut self.config.overlay.style, (*id).to_string(), *name);
+        ui.horizontal(|ui| {
+            ui.label("Mostrar:");
+            ui.radio_value(
+                &mut self.config.overlay.display_mode,
+                DisplayMode::Keys,
+                "Teclas sueltas",
+            );
+            ui.radio_value(
+                &mut self.config.overlay.display_mode,
+                DisplayMode::Keyboard,
+                "Teclado",
+            );
+        });
+        ui.add_space(6.0);
+
+        if self.config.overlay.display_mode == DisplayMode::Keyboard {
+            let current_layout = crate::keyboard::resolve(&self.config.overlay.keyboard_layout);
+            egui::ComboBox::from_label("Distribución")
+                .selected_text(current_layout.display_name)
+                .show_ui(ui, |ui| {
+                    for layout in crate::keyboard::available() {
+                        ui.selectable_value(
+                            &mut self.config.overlay.keyboard_layout,
+                            layout.id.to_string(),
+                            layout.display_name,
+                        );
+                    }
+                });
+
+            ui.add(
+                egui::Slider::new(
+                    &mut self.config.overlay.keyboard_scale,
+                    KEYBOARD_SCALE_MIN..=KEYBOARD_SCALE_MAX,
+                )
+                .step_by(0.05)
+                .text("Escala"),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Leyendas:");
+                for (value, text) in [
+                    (KeyLegends::Windows, "Windows"),
+                    (KeyLegends::Mac, "Mac"),
+                    (KeyLegends::Real, "Como el teclado"),
+                ] {
+                    ui.radio_value(&mut self.config.overlay.keyboard_legends, value, text);
                 }
             });
+            ui.checkbox(
+                &mut self.config.overlay.keyboard_show_combo,
+                "Mostrar combinación encima",
+            );
+            if self.config.overlay.keyboard_show_combo {
+                ui.add(
+                    egui::Slider::new(&mut self.config.overlay.duration_ms, 300..=5000)
+                        .text("Duración de combinación (ms)"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.config.overlay.fade_out_ms, 0..=1500)
+                        .text("Fade out de combinación (ms)"),
+                );
+            }
+        } else {
+            let current_style = self
+                .styles
+                .iter()
+                .find(|(id, _)| *id == self.config.overlay.style)
+                .map(|(_, name)| *name)
+                .unwrap_or("keycap");
+            egui::ComboBox::from_label("Estilo")
+                .selected_text(current_style)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &self.styles {
+                        ui.selectable_value(
+                            &mut self.config.overlay.style,
+                            (*id).to_string(),
+                            *name,
+                        );
+                    }
+                });
 
-        ui.add(egui::Slider::new(&mut self.config.overlay.font_size, 12..=96).text("Tamaño (px)"));
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.duration_ms, 300..=5000)
-                .text("Duración (ms)"),
-        );
-        ui.add(egui::Slider::new(&mut self.config.overlay.max_keys, 1..=20).text("Máx. teclas"));
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.font_size, 12..=96).text("Tamaño (px)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.duration_ms, 300..=5000)
+                    .text("Duración (ms)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.max_keys, 1..=20).text("Máx. teclas"),
+            );
 
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new("Geometría del keycap").strong());
-        ui.add(egui::Slider::new(&mut self.config.overlay.radius, 0.0..=24.0).text("Radio (px)"));
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.pad_x, 4.0..=32.0).text("Padding X (px)"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.pad_y, 2.0..=24.0).text("Padding Y (px)"),
-        );
-        ui.add(egui::Slider::new(&mut self.config.overlay.gap, 0.0..=24.0).text("Separación (px)"));
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Geometría del keycap").strong());
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.radius, 0.0..=24.0).text("Radio (px)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.pad_x, 4.0..=32.0)
+                    .text("Padding X (px)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.pad_y, 2.0..=24.0)
+                    .text("Padding Y (px)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.gap, 0.0..=24.0).text("Separación (px)"),
+            );
 
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new("Animación").strong());
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.fade_in_ms, 0..=600)
-                .text("Fade in (ms, 0 = instantáneo)"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.fade_out_ms, 0..=1500)
-                .text("Fade out (ms, 0 = instantáneo)"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.config.overlay.rise_px, 0.0..=40.0)
-                .text("Subida al desvanecerse (px)"),
-        );
-        ui.checkbox(
-            &mut self.config.overlay.keep_until_pushed,
-            "Mantener teclas hasta que sean empujadas (sin fade-out)",
-        );
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Animación").strong());
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.fade_in_ms, 0..=600)
+                    .text("Fade in (ms, 0 = instantáneo)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.fade_out_ms, 0..=1500)
+                    .text("Fade out (ms, 0 = instantáneo)"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.config.overlay.rise_px, 0.0..=40.0)
+                    .text("Subida al desvanecerse (px)"),
+            );
+            ui.checkbox(
+                &mut self.config.overlay.keep_until_pushed,
+                "Mantener teclas hasta que sean empujadas (sin fade-out)",
+            );
+        }
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -846,14 +1044,333 @@ fn grid_picker(ui: &mut egui::Ui, cell: &mut u8) {
     });
 }
 
+/// Merge overlay position fields from the on-disk config into `target` for any
+/// field the user has not edited in this Settings session.
+fn merge_disk_position(target: &mut OverlayConfig, disk: &OverlayConfig, edited: &PositionEdits) {
+    if !edited.x {
+        target.x = disk.x;
+    }
+    if !edited.y {
+        target.y = disk.y;
+    }
+    if !edited.grid_cell {
+        target.grid_cell = disk.grid_cell;
+    }
+    if !edited.monitor_id {
+        target.monitor_id = disk.monitor_id.clone();
+    }
+}
+
+/// Read `config.toml` at `path`, returning `Ok(None)` only when the file does
+/// not exist yet. Any other I/O error or TOML parse error is returned so the
+/// caller aborts the save instead of overwriting disk position fields unmerged.
+fn read_config_from(path: &Path) -> Result<Option<Config>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let cfg: Config = toml::from_str(&text)?;
+    Ok(Some(cfg))
+}
+
+/// Re-read unedited overlay position fields from `path`, merge them into a
+/// staged copy of `config`, and write to `path`. Baselines (`config`,
+/// `last_position`, `last_serialized`, and `position_edits`) are updated only
+/// after the write succeeds so failed saves retry cleanly.
+fn save_config_preserving_position(
+    config: &mut Config,
+    last_position: &mut PositionFields,
+    last_serialized: &mut String,
+    position_edits: &mut PositionEdits,
+    path: &Path,
+) -> Result<()> {
+    let mut staged = config.clone();
+    if let Some(disk) = read_config_from(path)? {
+        merge_disk_position(&mut staged.overlay, &disk.overlay, position_edits);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string_pretty(&staged)?;
+    std::fs::write(path, &text)?;
+
+    *config = staged;
+    *last_position = PositionFields::from_overlay(&config.overlay);
+    *last_serialized = text;
+    *position_edits = PositionEdits::default();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempConfigFile(PathBuf);
+    impl TempConfigFile {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "keycast_settings_test_{}_{}",
+                tag,
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir.join("config.toml"))
+        }
+    }
+    impl Drop for TempConfigFile {
+        fn drop(&mut self) {
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    fn test_app(config: Config, path: PathBuf) -> SettingsApp {
+        let last_serialized = toml::to_string_pretty(&config).unwrap_or_default();
+        let last_observed = last_serialized.clone();
+        let last_position = PositionFields::from_overlay(&config.overlay);
+        SettingsApp {
+            config,
+            monitors: Vec::new(),
+            styles: Vec::new(),
+            last_serialized,
+            last_observed,
+            last_position,
+            position_edits: PositionEdits::default(),
+            save_path: Some(path),
+            dirty: false,
+            last_edit: Instant::now(),
+            status: String::new(),
+            section: Section::General,
+            autostart: false,
+            autostart_error: None,
+        }
+    }
 
     #[test]
     fn explorer_path_is_absolute_and_ends_with_explorer() {
         let p = explorer_path();
         assert!(p.is_absolute(), "{p:?}");
         assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("explorer.exe"));
+    }
+
+    #[test]
+    fn flush_pending_save_writes_immediately_and_skips_when_clean() {
+        let tmp = TempConfigFile::new("flush_on_exit");
+        let mut app = test_app(Config::default(), tmp.0.clone());
+
+        // No edits yet -> flush is a no-op and does not create the file.
+        app.flush_pending_save();
+        assert!(!tmp.0.exists());
+
+        // Edit within the debounce window and close -> flush persists immediately.
+        app.config.overlay.font_size = 48;
+        app.dirty = true;
+        app.last_edit = Instant::now();
+        app.flush_pending_save();
+
+        assert!(!app.dirty);
+        let saved = read_config_from(&tmp.0)
+            .unwrap()
+            .expect("config must be saved on exit");
+        assert_eq!(saved.overlay.font_size, 48);
+    }
+
+    #[test]
+    fn save_preserves_overlay_position_from_disk_unless_edited_in_settings() {
+        let tmp = TempConfigFile::new("preserve_position");
+        let initial = Config::default();
+        std::fs::write(&tmp.0, toml::to_string_pretty(&initial).unwrap()).unwrap();
+        let mut app = test_app(initial, tmp.0.clone());
+
+        // Simulate the overlay process persisting a drag while Settings is open.
+        let mut disk = Config::default();
+        disk.overlay.x = 640;
+        disk.overlay.y = 480;
+        disk.overlay.grid_cell = 0;
+        disk.overlay.monitor_id = r"\\.\DISPLAY2".into();
+        std::fs::write(&tmp.0, toml::to_string_pretty(&disk).unwrap()).unwrap();
+
+        // User edits an unrelated setting (font_size) and saves.
+        app.config.overlay.font_size = 44;
+        app.flush_pending_save();
+
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        assert_eq!(saved.overlay.font_size, 44);
+        assert_eq!(saved.overlay.x, 640);
+        assert_eq!(saved.overlay.y, 480);
+        assert_eq!(saved.overlay.grid_cell, 0);
+        assert_eq!(saved.overlay.monitor_id, r"\\.\DISPLAY2");
+
+        // Now user explicitly changes grid_cell in Settings; that edit wins,
+        // while unedited x/y/monitor_id from disk remain preserved.
+        app.config.overlay.grid_cell = 9;
+        app.flush_pending_save();
+
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        assert_eq!(saved.overlay.grid_cell, 9);
+        assert_eq!(saved.overlay.x, 640);
+        assert_eq!(saved.overlay.y, 480);
+        assert_eq!(saved.overlay.monitor_id, r"\\.\DISPLAY2");
+        assert_eq!(app.position_edits, PositionEdits::default());
+
+        // After a successful save, position_edits is reset: a subsequent drag
+        // persisted by the overlay must not be overwritten by the earlier
+        // grid_cell edit on later unrelated saves.
+        let mut dragged = saved;
+        dragged.overlay.grid_cell = 0;
+        dragged.overlay.x = 720;
+        dragged.overlay.y = 510;
+        dragged.overlay.monitor_id = r"\\.\DISPLAY3".into();
+        std::fs::write(&tmp.0, toml::to_string_pretty(&dragged).unwrap()).unwrap();
+
+        app.config.overlay.font_size = 50;
+        app.flush_pending_save();
+
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        assert_eq!(saved.overlay.font_size, 50);
+        assert_eq!(saved.overlay.grid_cell, 0);
+        assert_eq!(saved.overlay.x, 720);
+        assert_eq!(saved.overlay.y, 510);
+        assert_eq!(saved.overlay.monitor_id, r"\\.\DISPLAY3");
+    }
+
+    #[test]
+    fn save_aborts_on_unparseable_existing_file_and_retries_later() {
+        let tmp = TempConfigFile::new("abort_unparseable");
+        let initial = Config::default();
+        let mut app = test_app(initial, tmp.0.clone());
+        let orig_serialized = app.last_serialized.clone();
+        let orig_position = app.last_position.clone();
+
+        // Existing file is unreadable/malformed: save must abort without
+        // clobbering it or advancing baselines.
+        let broken = "[overlay\nthis is not valid toml";
+        std::fs::write(&tmp.0, broken).unwrap();
+
+        app.config.overlay.font_size = 46;
+        app.config.overlay.grid_cell = 7;
+        app.flush_pending_save();
+
+        assert!(app.dirty, "failed save must stay dirty for retry");
+        assert_eq!(app.last_serialized, orig_serialized);
+        assert_eq!(app.last_position, orig_position);
+        assert!(app.position_edits.grid_cell);
+        assert_eq!(
+            std::fs::read_to_string(&tmp.0).unwrap(),
+            broken,
+            "malformed file must not be overwritten unmerged"
+        );
+
+        // Once disk holds a valid config, the next flush retries and succeeds,
+        // preserving unedited disk fields and applying our pending edits.
+        let mut disk = Config::default();
+        disk.overlay.x = 810;
+        disk.overlay.y = 320;
+        disk.overlay.monitor_id = r"\\.\DISPLAY2".into();
+        std::fs::write(&tmp.0, toml::to_string_pretty(&disk).unwrap()).unwrap();
+
+        app.flush_pending_save();
+
+        assert!(!app.dirty);
+        assert_eq!(app.position_edits, PositionEdits::default());
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        assert_eq!(saved.overlay.font_size, 46);
+        assert_eq!(saved.overlay.grid_cell, 7);
+        assert_eq!(saved.overlay.x, 810);
+        assert_eq!(saved.overlay.y, 320);
+        assert_eq!(saved.overlay.monitor_id, r"\\.\DISPLAY2");
+    }
+
+    #[test]
+    fn save_write_failure_keeps_dirty_and_baselines_until_retry_succeeds() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = TempConfigFile::new("write_failure_retry");
+        let mut disk = Config::default();
+        disk.overlay.x = 500;
+        disk.overlay.y = 250;
+        std::fs::write(&tmp.0, toml::to_string_pretty(&disk).unwrap()).unwrap();
+
+        let mut app = test_app(Config::default(), tmp.0.clone());
+        let orig_serialized = app.last_serialized.clone();
+        let orig_position = app.last_position.clone();
+
+        // Hold a handle with FILE_SHARE_READ only so reading succeeds but
+        // writing fails with ERROR_SHARING_VIOLATION.
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&tmp.0)
+            .unwrap();
+
+        app.config.overlay.font_size = 54;
+        app.config.overlay.grid_cell = 3;
+        app.save_now();
+
+        assert!(app.dirty, "write failure must leave dirty=true for retry");
+        assert_eq!(app.last_serialized, orig_serialized);
+        assert_eq!(app.last_position, orig_position);
+        assert!(app.position_edits.grid_cell);
+
+        // Release the lock and retry via flush_pending_save (on_exit path).
+        drop(lock);
+        app.flush_pending_save();
+
+        assert!(!app.dirty);
+        assert_eq!(app.position_edits, PositionEdits::default());
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        assert_eq!(saved.overlay.font_size, 54);
+        assert_eq!(saved.overlay.grid_cell, 3);
+        assert_eq!(saved.overlay.x, 500);
+        assert_eq!(saved.overlay.y, 250);
+    }
+
+    #[test]
+    fn reverted_position_edit_is_not_sticky_and_preserves_disk_drag() {
+        let tmp = TempConfigFile::new("reverted_position_not_sticky");
+        let initial = Config::default();
+        std::fs::write(&tmp.0, toml::to_string_pretty(&initial).unwrap()).unwrap();
+        let mut app = test_app(initial.clone(), tmp.0.clone());
+
+        // User edits grid_cell and monitor_id, then reverts them before saving.
+        app.config.overlay.grid_cell = 9;
+        app.config.overlay.monitor_id = r"\\.\DISPLAY9".into();
+        app.record_position_edits();
+        assert!(app.position_edits.grid_cell);
+        assert!(app.position_edits.monitor_id);
+
+        app.dirty = true;
+        app.config.overlay.grid_cell = initial.overlay.grid_cell;
+        app.config.overlay.monitor_id = initial.overlay.monitor_id.clone();
+        app.flush_pending_save();
+
+        assert!(!app.dirty, "reverted edit must clear dirty");
+        assert_eq!(
+            app.position_edits,
+            PositionEdits::default(),
+            "reverted position edits must not stay sticky"
+        );
+
+        // Simulate the overlay process persisting a drag to disk.
+        let mut disk = initial;
+        disk.overlay.grid_cell = 0;
+        disk.overlay.x = 640;
+        disk.overlay.y = 480;
+        disk.overlay.monitor_id = r"\\.\DISPLAY2".into();
+        std::fs::write(&tmp.0, toml::to_string_pretty(&disk).unwrap()).unwrap();
+
+        // Editing an unrelated setting must preserve the dragged position on disk.
+        app.config.overlay.font_size = 52;
+        app.flush_pending_save();
+
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        assert_eq!(saved.overlay.font_size, 52);
+        assert_eq!(saved.overlay.grid_cell, 0);
+        assert_eq!(saved.overlay.x, 640);
+        assert_eq!(saved.overlay.y, 480);
+        assert_eq!(saved.overlay.monitor_id, r"\\.\DISPLAY2");
     }
 }

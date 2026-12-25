@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 100" data-dx="-2.3">
+<polygon fill="currentColor" points="56.5,41.5 61.5,41.5 70,35 71.5,35 71.5,61 70,61 61.5,53.5 56.5,53.5"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M73.5 43.5Q76.5 47.5 73.5 51.5"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M79.5 37.5Q86 47.5 79.5 57.5"/>
+<text x="95.8" y="85.5" font-size="16.5" text-anchor="start" fill="currentColor">ins</text></svg>

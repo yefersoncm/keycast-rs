@@ -9,12 +9,14 @@ use anyhow::Result;
 
 mod app;
 mod autostart;
+mod battery;
 mod brightness;
 mod config;
 mod events;
 mod filter;
 mod hook;
 mod hotkeys;
+mod keyboard;
 mod monitors;
 mod overlay;
 mod power_mode;
@@ -68,6 +70,7 @@ fn main() -> Result<()> {
     telemetry::install_panic_hook(telemetry.clone());
     let started = std::time::Instant::now();
     if telemetry.is_active() {
+        telemetry.prune_old_entries(config.telemetry.retention_days);
         log::info!("Telemetry is enabled (anonymous, local). See PRIVACY.md.");
         let monitors = monitors::enumerate().map(|m| m.len()).unwrap_or(0);
         telemetry.record(telemetry::Event::AppStarted {
@@ -80,7 +83,7 @@ fn main() -> Result<()> {
     }
 
     // Hand off to the app coordinator which sets up all threads and runs the UI event loop
-    let result = app::run(config);
+    let result = app::run(config, telemetry.clone());
 
     if telemetry.is_active() {
         telemetry.record(telemetry::Event::SessionEnded {

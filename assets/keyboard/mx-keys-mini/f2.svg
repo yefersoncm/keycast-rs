@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 100" data-dx="1.3">
+<circle id="led" cx="16.5" cy="18.7" r="4.6" fill="#1a1a1a"/>
+<text x="30" y="58.2" font-size="29" text-anchor="start" fill="currentColor">2</text>
+<path d="M52.5 56V39.2H67.5" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<path d="M46.3 57.7H82.5" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<rect x="71.8" y="33.8" width="9" height="15" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<path d="M77.3 49V56" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<rect x="87.3" y="40" width="4.8" height="9.6" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<text x="92.2" y="85.5" font-size="16.5" text-anchor="start" fill="currentColor">F2</text>
+</svg>

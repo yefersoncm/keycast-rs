@@ -23,10 +23,12 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, HotkeysConfig, OverlayConfig, TelemetryConfig, ThemeConfig};
 
@@ -37,6 +39,10 @@ pub const CONSENT_VERSION: u32 = 1;
 
 /// File name of the local event log inside the KeyCast data directory.
 const LOG_FILE: &str = "telemetry.jsonl";
+
+/// Seconds in one day, used to turn `TelemetryConfig::retention_days` into a
+/// Unix-timestamp cutoff.
+const SECS_PER_DAY: u64 = 86_400;
 
 /// The closed set of events we may record. Every field is an enum, a number, or
 /// a bool — there is deliberately no field carrying user content. The only
@@ -147,12 +153,24 @@ struct Record<'a> {
     event: &'a Event,
 }
 
+/// Whether telemetry should be active for the given config: explicitly enabled,
+/// accepted under the current [`CONSENT_VERSION`], and carrying a non-empty
+/// anonymous install id.
+pub fn should_be_active(cfg: &TelemetryConfig) -> bool {
+    cfg.enabled && cfg.consent_version >= CONSENT_VERSION && !cfg.install_id.is_empty()
+}
+
 /// The telemetry sink. Methods are no-ops unless the user opted in under the
-/// current consent version. Cheap to clone (used by the panic hook).
+/// current consent version. Cheap to clone (used by the panic hook and the
+/// overlay's live config reloader, which share the active state).
 #[derive(Clone)]
 pub struct Telemetry {
-    active: bool,
-    install_id: String,
+    active: Arc<AtomicBool>,
+    retention_days: Arc<AtomicU32>,
+    install_id: Arc<RwLock<String>>,
+    /// Serializes log appends and retention pruning so concurrent writes never
+    /// interleave or get overwritten by a prune rewrite.
+    io_lock: Arc<Mutex<()>>,
     log_path: PathBuf,
 }
 
@@ -160,37 +178,179 @@ impl Telemetry {
     /// Build the sink from config. It is *active* only when the user enabled
     /// telemetry, accepted the current consent version, and has an install id.
     pub fn from_config(cfg: &TelemetryConfig, log_path: PathBuf) -> Self {
-        let active =
-            cfg.enabled && cfg.consent_version >= CONSENT_VERSION && !cfg.install_id.is_empty();
         Self {
-            active,
-            install_id: cfg.install_id.clone(),
+            active: Arc::new(AtomicBool::new(should_be_active(cfg))),
+            retention_days: Arc::new(AtomicU32::new(cfg.retention_days)),
+            install_id: Arc::new(RwLock::new(cfg.install_id.clone())),
+            io_lock: Arc::new(Mutex::new(())),
             log_path,
         }
     }
 
+    /// Re-evaluate the active flag, retention window, and install id from a
+    /// live-reloaded config. Because the state is shared across clones,
+    /// disabling telemetry in Settings immediately stops recording on exit and
+    /// in the panic hook. When telemetry transitions from inactive to active,
+    /// or when `retention_days` is tightened while active, prunes expired
+    /// entries from any existing log file.
+    pub fn update_from_config(&self, cfg: &TelemetryConfig) {
+        let active = should_be_active(cfg);
+        let prev_days = self
+            .retention_days
+            .swap(cfg.retention_days, Ordering::AcqRel);
+        let was_active = if !active {
+            // Desactivar antes de mutar/vaciar install_id para que ningún lector vea active=true con id vacío.
+            let prev = self.active.swap(false, Ordering::AcqRel);
+            let mut id = self.install_id.write().unwrap_or_else(|p| p.into_inner());
+            *id = cfg.install_id.clone();
+            prev
+        } else {
+            // Poblar install_id válido antes de publicar active=true.
+            {
+                let mut id = self.install_id.write().unwrap_or_else(|p| p.into_inner());
+                *id = cfg.install_id.clone();
+            }
+            self.active.swap(true, Ordering::AcqRel)
+        };
+
+        let tighter_retention =
+            cfg.retention_days > 0 && (prev_days == 0 || cfg.retention_days < prev_days);
+        if active && (!was_active || tighter_retention) {
+            self.prune_old_entries(cfg.retention_days);
+        }
+    }
+
     pub fn is_active(&self) -> bool {
-        self.active
+        self.active.load(Ordering::Acquire)
     }
 
     /// Append an event to the local log. A hard no-op while inactive; never
     /// panics or surfaces errors (telemetry must not affect the app).
     pub fn record(&self, event: Event) {
-        if !self.active {
+        if !self.is_active() {
+            return;
+        }
+        let install_id = self
+            .install_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if install_id.is_empty() {
             return;
         }
         let rec = Record {
             ts: now_secs(),
-            install_id: &self.install_id,
+            install_id: &install_id,
             app_version: app_version(),
             consent_version: CONSENT_VERSION,
             event: &event,
         };
         if let Ok(mut line) = serde_json::to_string(&rec) {
             line.push('\n');
+            let _guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
             let _ = append(&self.log_path, &line);
         }
     }
+
+    /// Non-blocking crash recorder for the panic hook. Uses `try_read` and
+    /// `try_lock` so a panic while either lock is held never deadlocks.
+    fn record_crash(&self, message: String) {
+        if !self.is_active() {
+            return;
+        }
+        let Ok(id_guard) = self.install_id.try_read() else {
+            return;
+        };
+        let install_id = id_guard.clone();
+        drop(id_guard);
+        if install_id.is_empty() {
+            return;
+        }
+
+        let event = Event::Crashed { message };
+        let rec = Record {
+            ts: now_secs(),
+            install_id: &install_id,
+            app_version: app_version(),
+            consent_version: CONSENT_VERSION,
+            event: &event,
+        };
+        let Ok(mut line) = serde_json::to_string(&rec) else {
+            return;
+        };
+        line.push('\n');
+
+        let Ok(_io_guard) = self.io_lock.try_lock() else {
+            return;
+        };
+        let _ = append(&self.log_path, &line);
+    }
+
+    /// Remove entries older than `retention_days` from the local event log.
+    /// No-op when inactive, when `retention_days == 0` (keep forever per
+    /// schema), or if the log file does not exist yet. Serialized with
+    /// [`record`](Self::record) via `io_lock` and rewritten via a sibling `.tmp`
+    /// file + rename. Best-effort.
+    pub fn prune_old_entries(&self, retention_days: u32) {
+        if !self.is_active() || retention_days == 0 || self.log_path.as_os_str().is_empty() {
+            return;
+        }
+        let _guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(content) = std::fs::read_to_string(&self.log_path) else {
+            return;
+        };
+        let pruned = prune_lines(&content, now_secs(), retention_days);
+        if pruned != content {
+            let tmp_path = temp_path_for(&self.log_path);
+            if std::fs::write(&tmp_path, pruned).is_ok()
+                && std::fs::rename(&tmp_path, &self.log_path).is_err()
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+    }
+}
+
+/// Sibling temporary file path used for atomic-ish log rewrites (`<path>.tmp`).
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+/// Keep only JSONL lines whose `ts` is within `retention_days` of `now_ts`.
+///
+/// Per `TelemetryConfig::retention_days`, `0` means "keep forever" and returns
+/// `content` untouched. Lines whose `ts` cannot be parsed are preserved rather
+/// than silently discarded; blank lines are skipped when pruning is active.
+pub fn prune_lines(content: &str, now_ts: u64, retention_days: u32) -> String {
+    if retention_days == 0 {
+        return content.to_string();
+    }
+    let cutoff = now_ts.saturating_sub(u64::from(retention_days).saturating_mul(SECS_PER_DAY));
+    let mut out = String::with_capacity(content.len());
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let keep = match extract_ts(line) {
+            Some(ts) => ts >= cutoff,
+            None => true,
+        };
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn extract_ts(line: &str) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct TsOnly {
+        ts: u64,
+    }
+    serde_json::from_str::<TsOnly>(line).ok().map(|r| r.ts)
 }
 
 /// Install a panic hook that records a scrubbed [`Event::Crashed`] (when active)
@@ -199,9 +359,7 @@ pub fn install_panic_hook(sink: Telemetry) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if sink.is_active() {
-            sink.record(Event::Crashed {
-                message: scrub(&info.to_string()),
-            });
+            sink.record_crash(scrub(&info.to_string()));
         }
         prev(info);
     }));
@@ -413,7 +571,267 @@ mod tests {
 
         // Enabled + current consent + an id → active.
         cfg.install_id = new_install_id();
+        assert!(should_be_active(&cfg));
         assert!(Telemetry::from_config(&cfg, PathBuf::new()).is_active());
+    }
+
+    #[test]
+    fn live_update_toggles_shared_clones_and_stops_writing() {
+        let log_path = std::env::temp_dir().join(format!(
+            "keycast_telemetry_live_toggle_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let mut cfg = TelemetryConfig {
+            enabled: true,
+            install_id: new_install_id(),
+            consent_version: CONSENT_VERSION,
+            ..Default::default()
+        };
+        let main_sink = Telemetry::from_config(&cfg, log_path.clone());
+        let hook_sink = main_sink.clone();
+        assert!(main_sink.is_active());
+        assert!(hook_sink.is_active());
+
+        // Disabling via live config reload immediately deactivates all clones,
+        // so neither exit nor panic hook recreates a deleted telemetry.jsonl.
+        cfg.enabled = false;
+        main_sink.update_from_config(&cfg);
+        assert!(!main_sink.is_active());
+        assert!(!hook_sink.is_active());
+
+        hook_sink.record(Event::SessionEnded { duration: "<1m" });
+        assert!(
+            !log_path.exists(),
+            "disabled telemetry must not create telemetry.jsonl"
+        );
+
+        // Re-enabling without current consent or install_id keeps it inactive.
+        cfg.enabled = true;
+        cfg.consent_version = CONSENT_VERSION - 1;
+        main_sink.update_from_config(&cfg);
+        assert!(!hook_sink.is_active());
+
+        cfg.consent_version = CONSENT_VERSION;
+        cfg.install_id.clear();
+        main_sink.update_from_config(&cfg);
+        assert!(!hook_sink.is_active());
+
+        // Valid opt-in re-activates all clones.
+        cfg.install_id = new_install_id();
+        main_sink.update_from_config(&cfg);
+        assert!(hook_sink.is_active());
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn prune_lines_drops_entries_older_than_retention_days() {
+        let now = 100 * SECS_PER_DAY;
+        let old = format!(r#"{{"ts":{},"event":"session_ended"}}"#, 69 * SECS_PER_DAY);
+        let boundary = format!(r#"{{"ts":{},"event":"session_ended"}}"#, 70 * SECS_PER_DAY);
+        let recent = format!(r#"{{"ts":{},"event":"session_ended"}}"#, 99 * SECS_PER_DAY);
+        let malformed = "not-json-without-ts";
+        let input = format!("{old}\n{boundary}\n{recent}\n{malformed}\n");
+
+        let pruned = prune_lines(&input, now, 30);
+        assert!(
+            !pruned.contains(&old),
+            "entry older than 30d must be dropped"
+        );
+        assert!(
+            pruned.contains(&boundary),
+            "entry at exact cutoff must stay"
+        );
+        assert!(pruned.contains(&recent), "recent entry must stay");
+        assert!(
+            pruned.contains(malformed),
+            "unparseable line must not panic"
+        );
+
+        // All entries expired -> empty output.
+        assert_eq!(prune_lines(&format!("{old}\n"), now, 30), "");
+    }
+
+    #[test]
+    fn prune_lines_zero_retention_keeps_everything() {
+        let input =
+            "{\"ts\":1,\"event\":\"session_ended\"}\n{\"ts\":2,\"event\":\"session_ended\"}\n";
+        assert_eq!(prune_lines(input, 100 * SECS_PER_DAY, 0), input);
+    }
+
+    #[test]
+    fn prune_old_entries_rewrites_via_tmp_and_leaves_no_tmp_file() {
+        let log_path = std::env::temp_dir().join(format!(
+            "keycast_telemetry_prune_tmp_{}.jsonl",
+            std::process::id()
+        ));
+        let tmp_path = temp_path_for(&log_path);
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let now = now_secs();
+        let old = format!(
+            r#"{{"ts":{},"event":"session_ended"}}"#,
+            now.saturating_sub(40 * SECS_PER_DAY)
+        );
+        let recent = format!(r#"{{"ts":{now},"event":"session_ended"}}"#);
+        std::fs::write(&log_path, format!("{old}\n{recent}\n")).unwrap();
+
+        let cfg = TelemetryConfig {
+            enabled: true,
+            install_id: new_install_id(),
+            consent_version: CONSENT_VERSION,
+            retention_days: 30,
+            ..Default::default()
+        };
+        let t = Telemetry::from_config(&cfg, log_path.clone());
+        t.prune_old_entries(cfg.retention_days);
+
+        let after = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!after.contains(&old), "expired line must be removed");
+        assert!(after.contains(&recent), "recent line must stay");
+        assert!(
+            !tmp_path.exists(),
+            "temporary prune file must be renamed away"
+        );
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn live_enable_from_inactive_prunes_existing_log() {
+        let log_path = std::env::temp_dir().join(format!(
+            "keycast_telemetry_live_prune_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let now = now_secs();
+        let old = format!(
+            r#"{{"ts":{},"event":"session_ended"}}"#,
+            now.saturating_sub(60 * SECS_PER_DAY)
+        );
+        let recent = format!(r#"{{"ts":{now},"event":"session_ended"}}"#);
+        std::fs::write(&log_path, format!("{old}\n{recent}\n")).unwrap();
+
+        let mut cfg = TelemetryConfig {
+            enabled: false,
+            install_id: new_install_id(),
+            consent_version: CONSENT_VERSION,
+            retention_days: 30,
+            ..Default::default()
+        };
+        let t = Telemetry::from_config(&cfg, log_path.clone());
+        assert!(!t.is_active());
+
+        // Transitioning from inactive to active via live reload must prune.
+        cfg.enabled = true;
+        t.update_from_config(&cfg);
+        assert!(t.is_active());
+
+        let after = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !after.contains(&old),
+            "expired line must be pruned on live enable"
+        );
+        assert!(after.contains(&recent), "recent line must stay");
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn live_tighter_retention_while_active_prunes_existing_log() {
+        let log_path = std::env::temp_dir().join(format!(
+            "keycast_telemetry_live_tighter_retention_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let now = now_secs();
+        let old_40d = format!(
+            r#"{{"ts":{},"event":"session_ended"}}"#,
+            now.saturating_sub(40 * SECS_PER_DAY)
+        );
+        let old_10d = format!(
+            r#"{{"ts":{},"event":"session_ended"}}"#,
+            now.saturating_sub(10 * SECS_PER_DAY)
+        );
+        let recent = format!(r#"{{"ts":{now},"event":"session_ended"}}"#);
+        std::fs::write(&log_path, format!("{old_40d}\n{old_10d}\n{recent}\n")).unwrap();
+
+        let mut cfg = TelemetryConfig {
+            enabled: true,
+            install_id: new_install_id(),
+            consent_version: CONSENT_VERSION,
+            retention_days: 0, // keep forever
+            ..Default::default()
+        };
+        let t = Telemetry::from_config(&cfg, log_path.clone());
+        assert!(t.is_active());
+
+        // Switching from keep-forever (0) to 30 days while active must prune >30d entries.
+        cfg.retention_days = 30;
+        t.update_from_config(&cfg);
+        let after_30 = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !after_30.contains(&old_40d),
+            "40d entry must be pruned when retention changes 0 -> 30"
+        );
+        assert!(after_30.contains(&old_10d), "10d entry must stay at 30d");
+        assert!(after_30.contains(&recent), "recent entry must stay");
+
+        // Reducing retention from 30 to 7 days while active must prune >7d entries.
+        cfg.retention_days = 7;
+        t.update_from_config(&cfg);
+        let after_7 = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !after_7.contains(&old_10d),
+            "10d entry must be pruned when retention shrinks 30 -> 7"
+        );
+        assert!(after_7.contains(&recent), "recent entry must stay");
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn record_crash_skips_without_blocking_when_locks_are_held() {
+        let log_path = std::env::temp_dir().join(format!(
+            "keycast_telemetry_crash_nonblocking_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+
+        let cfg = TelemetryConfig {
+            enabled: true,
+            install_id: new_install_id(),
+            consent_version: CONSENT_VERSION,
+            ..Default::default()
+        };
+        let t = Telemetry::from_config(&cfg, log_path.clone());
+
+        // Holding install_id write lock: record_crash must bail without blocking.
+        {
+            let _id_guard = t.install_id.write().unwrap();
+            t.record_crash("blocked on install_id".into());
+        }
+        assert!(!log_path.exists());
+
+        // Holding io_lock: record_crash must bail without blocking.
+        {
+            let _io_guard = t.io_lock.lock().unwrap();
+            t.record_crash("blocked on io_lock".into());
+        }
+        assert!(!log_path.exists());
+
+        // When locks are free, record_crash writes the event normally.
+        t.record_crash("clean crash message".into());
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains(r#""event":"crashed""#), "{logged}");
+        assert!(logged.contains("clean crash message"), "{logged}");
+
+        let _ = std::fs::remove_file(&log_path);
     }
 
     #[test]

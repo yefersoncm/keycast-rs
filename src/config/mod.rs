@@ -169,4 +169,63 @@ mod tests {
         let exe = TempDir::new("noroaming_exe"); // no marker
         assert!(resolve_dir(Some(exe.0.clone()), None).is_err());
     }
+
+    #[test]
+    fn legacy_config_without_keyboard_fields_deserializes_with_defaults() {
+        let legacy_toml = r#"
+[overlay]
+x = 320
+y = 480
+style = "mechanical"
+duration_ms = 2000
+font_size = 36
+label_mode = "combination"
+show_modifiers_alone = true
+
+[filter]
+mode = "hotkeys"
+"#;
+        let cfg: Config = toml::from_str(legacy_toml).expect("legacy config must parse");
+        assert_eq!(cfg.overlay.x, 320);
+        assert_eq!(cfg.overlay.y, 480);
+        assert_eq!(cfg.overlay.style, "mechanical");
+        assert_eq!(cfg.overlay.font_size, 36);
+        assert_eq!(cfg.overlay.display_mode, DisplayMode::Keys);
+        assert_eq!(cfg.overlay.keyboard_layout, "compact-us");
+        assert!((cfg.overlay.keyboard_scale - 1.0).abs() < f32::EPSILON);
+        assert!(cfg.overlay.keyboard_show_combo);
+    }
+
+    #[test]
+    fn keyboard_mode_config_round_trips_through_toml() {
+        let mut cfg = Config::default();
+        cfg.overlay.display_mode = DisplayMode::Keyboard;
+        cfg.overlay.keyboard_layout = "compact-us".into();
+        cfg.overlay.keyboard_scale = 1.25;
+        cfg.overlay.keyboard_show_combo = false;
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        assert!(serialized.contains("display_mode = \"keyboard\""));
+        let parsed: Config = toml::from_str(&serialized).expect("re-parse config");
+        assert_eq!(parsed.overlay.display_mode, DisplayMode::Keyboard);
+        assert_eq!(parsed.overlay.keyboard_layout, "compact-us");
+        assert!((parsed.overlay.keyboard_scale - 1.25).abs() < f32::EPSILON);
+        assert!(!parsed.overlay.keyboard_show_combo);
+    }
+
+    #[test]
+    fn keyboard_scale_is_saved_with_two_decimals() {
+        let mut cfg = Config::default();
+        cfg.overlay.keyboard_scale = 1.53;
+        cfg.overlay.keyboard_legends = KeyLegends::Mac;
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        assert!(
+            serialized.contains("keyboard_scale = 1.53\n"),
+            "{serialized}"
+        );
+        assert!(serialized.contains("keyboard_legends = \"mac\""));
+        let parsed: Config = toml::from_str(&serialized).expect("re-parse config");
+        assert!((parsed.overlay.keyboard_scale - 1.53).abs() < 1e-6);
+        assert_eq!(parsed.overlay.keyboard_legends, KeyLegends::Mac);
+    }
 }

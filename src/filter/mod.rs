@@ -282,6 +282,14 @@ fn app_matches(blocklist_lc: &[String], exe_lc: &str) -> bool {
 fn is_hotkey_worthy(event: &HookEvent) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
+    // A keystroke that produces a printable text character (plain typing,
+    // Shift+key, or AltGr+key which Windows reports as Ctrl+Alt) is text input,
+    // not a shortcut — keep it hidden in Hotkeys mode so password symbols like
+    // `@` or `#` never leak. Win combos are never text input.
+    if event.produces_text && !event.modifiers.win {
+        return false;
+    }
+
     // Any combo with Ctrl/Alt/Win counts as a hotkey.
     // Shift alone doesn't (shift+letter is just capitalization, not a shortcut).
     if event.modifiers.ctrl || event.modifiers.alt || event.modifiers.win {
@@ -452,10 +460,62 @@ mod tests {
             scan_code: 0,
             result_label: String::new(),
             combo_label: String::new(),
+            produces_text: false,
             is_down: true,
             modifiers: crate::events::Modifiers::default(),
             timestamp: std::time::Instant::now(),
         }
+    }
+
+    #[test]
+    fn altgr_text_character_is_hidden_in_hotkeys_mode() {
+        // On Spanish/Latin layouts, AltGr+2 produces '@' while Windows reports
+        // both Ctrl and Alt as held. Because it produces text (and Win is not
+        // held), Hotkeys mode must treat it as text input, not a shortcut.
+        let mut altgr_at = key_event(0x32); // '2'
+        altgr_at.result_label = "@".into();
+        altgr_at.produces_text = true;
+        altgr_at.modifiers = crate::events::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(
+            !is_hotkey_worthy(&altgr_at),
+            "AltGr text symbol must stay hidden in Hotkeys mode"
+        );
+    }
+
+    #[test]
+    fn real_shortcuts_and_named_keys_stay_visible_in_hotkeys_mode() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        // Ctrl+C does not produce printable text -> visible.
+        let mut ctrl_c = key_event(0x43);
+        ctrl_c.result_label = "Ctrl+c".into();
+        ctrl_c.produces_text = false;
+        ctrl_c.modifiers.ctrl = true;
+        assert!(is_hotkey_worthy(&ctrl_c));
+
+        // Ctrl+Alt+Delete (named key) -> visible.
+        let mut ctrl_alt_del = key_event(VK_DELETE as u32);
+        ctrl_alt_del.result_label = "Ctrl+Alt+Delete".into();
+        ctrl_alt_del.produces_text = false;
+        ctrl_alt_del.modifiers.ctrl = true;
+        ctrl_alt_del.modifiers.alt = true;
+        assert!(is_hotkey_worthy(&ctrl_alt_del));
+
+        // Ctrl+Alt+P that produces no text -> still a shortcut -> visible.
+        let mut ctrl_alt_p = key_event(0x50);
+        ctrl_alt_p.result_label = "Ctrl+Alt+p".into();
+        ctrl_alt_p.produces_text = false;
+        ctrl_alt_p.modifiers.ctrl = true;
+        ctrl_alt_p.modifiers.alt = true;
+        assert!(is_hotkey_worthy(&ctrl_alt_p));
+
+        // Plain named keys (Esc, F5) -> visible.
+        assert!(is_hotkey_worthy(&key_event(VK_ESCAPE as u32)));
+        assert!(is_hotkey_worthy(&key_event(VK_F5 as u32)));
     }
 
     #[test]

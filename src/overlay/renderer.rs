@@ -24,7 +24,15 @@ use tiny_skia::{
     PremultipliedColorU8, SpreadMode, Stroke, Transform,
 };
 
-use crate::config::{Anchor, OverlayConfig, ThemeConfig};
+use crate::battery::BatteryStatus;
+use crate::config::KeyLegends;
+use crate::config::{sanitize_keyboard_scale, Anchor, OverlayConfig, ThemeConfig};
+use crate::keyboard::KeyboardLayout;
+use crate::overlay::keyboard_renderer::{
+    build_base_pixmap, cache_layout_glyphs, paint_caps_led, paint_combo_banner, paint_edit_plate,
+    paint_lit_key, paint_resize_glow, ComboBanner, KeyboardCache, KeyboardCacheKey,
+    KeyboardMetrics, LitKey, ScaledGlyphCache,
+};
 use crate::overlay::styles::{self, KeycapCtx, Style};
 
 /// Gap from the canvas edge to the content (handle or keycaps). Not user-tunable
@@ -131,11 +139,11 @@ impl Painter<'_> {
     }
 }
 
-/// A glyph rasterized at the renderer's fixed font size.
-struct Glyph {
-    metrics: Metrics,
+/// A glyph rasterized at a fixed font size.
+pub(super) struct Glyph {
+    pub(super) metrics: Metrics,
     /// Coverage mask, `metrics.width * metrics.height` bytes, top row first.
-    coverage: Vec<u8>,
+    pub(super) coverage: Vec<u8>,
 }
 
 pub struct Renderer {
@@ -149,6 +157,13 @@ pub struct Renderer {
     /// coords, or `None` if it wasn't drawn (drag disabled or idle). The overlay
     /// reads this for hit-testing the mouse.
     handle_rect: Option<(f32, f32)>,
+    /// Cached resting keyboard pixmap for [`DisplayMode::Keyboard`].
+    kb_cache: Option<KeyboardCache>,
+    /// Scaled glyph cache for keyboard legends and combo banners.
+    kb_glyphs: ScaledGlyphCache,
+    /// Number of times the resting keyboard base pixmap was rasterized.
+    #[cfg(test)]
+    kb_base_builds: usize,
 }
 
 impl Renderer {
@@ -173,6 +188,10 @@ impl Renderer {
             line,
             glyphs: HashMap::new(),
             handle_rect: None,
+            kb_cache: None,
+            kb_glyphs: ScaledGlyphCache::default(),
+            #[cfg(test)]
+            kb_base_builds: 0,
         })
     }
 
@@ -331,6 +350,162 @@ impl Renderer {
             })
             .sum()
     }
+
+    /// Render the full keyboard overlay: copies the cached base keyboard
+    /// `Pixmap` (rebuilding it only if layout, scale, theme, or dimensions
+    /// changed) and paints only active `lit_keys` plus an optional combo
+    /// banner or edit-position badge on top.
+    /// The last rendered frame.
+    pub fn pixmap(&self) -> &Pixmap {
+        &self.pixmap
+    }
+
+    /// Make every row from `y` down transparent in the last frame (used to
+    /// fold the keyboard down to its top bar) and return the frame.
+    pub fn clear_rows_from(&mut self, y: u32) -> &Pixmap {
+        let w = self.pixmap.width() as usize;
+        let h = self.pixmap.height() as usize;
+        let start = (y as usize).min(h) * w * 4;
+        self.pixmap.data_mut()[start..].fill(0);
+        &self.pixmap
+    }
+
+    pub fn render_keyboard(
+        &mut self,
+        layout: &'static KeyboardLayout,
+        raw_scale: f32,
+        show_combo: bool,
+        theme: &ThemeConfig,
+        lit_keys: &[LitKey],
+        caps_on: bool,
+        legends: KeyLegends,
+        battery: Option<BatteryStatus>,
+        channel: Option<u8>,
+        fn_lock: bool,
+        show_battery_percent: bool,
+        grip_hot: bool,
+        combo: Option<ComboBanner<'_>>,
+        edit_plate: Option<&str>,
+    ) -> &Pixmap {
+        self.handle_rect = None;
+
+        let scale = sanitize_keyboard_scale(raw_scale);
+        self.kb_glyphs.sync_scale(scale);
+
+        let canvas_w = self.pixmap.width();
+        let canvas_h = self.pixmap.height();
+        let cache_key = KeyboardCacheKey {
+            canvas_w,
+            canvas_h,
+            layout_id: layout.id,
+            scale_bits: scale.to_bits(),
+            theme: theme.clone(),
+            show_combo,
+            legends,
+            battery,
+            channel,
+            fn_lock,
+            show_battery_percent,
+        };
+
+        let needs_rebuild = self
+            .kb_cache
+            .as_ref()
+            .map(|c| c.key != cache_key)
+            .unwrap_or(true);
+
+        if needs_rebuild {
+            let metrics = KeyboardMetrics::new(layout, scale, show_combo);
+            cache_layout_glyphs(&mut self.kb_glyphs, &self.font, layout, &metrics, legends);
+            if let Some(base) = build_base_pixmap(
+                canvas_w,
+                canvas_h,
+                layout,
+                &metrics,
+                theme,
+                &self.kb_glyphs,
+                legends,
+                battery,
+                channel,
+                fn_lock,
+                show_battery_percent,
+            ) {
+                self.kb_cache = Some(KeyboardCache {
+                    key: cache_key,
+                    base,
+                    metrics,
+                });
+                #[cfg(test)]
+                {
+                    self.kb_base_builds += 1;
+                }
+            }
+        }
+
+        let Some(cache) = self.kb_cache.as_ref() else {
+            self.pixmap.fill(Color::TRANSPARENT);
+            return &self.pixmap;
+        };
+
+        // Fast memcpy of the pre-rendered resting graphite keyboard.
+        self.pixmap.data_mut().copy_from_slice(cache.base.data());
+        let metrics = cache.metrics;
+
+        for lit in lit_keys {
+            if lit.intensity <= 0.0 {
+                continue;
+            }
+            if let Some(key_def) = layout.keys.get(lit.index) {
+                paint_lit_key(
+                    &mut self.pixmap,
+                    &self.kb_glyphs,
+                    &metrics,
+                    key_def,
+                    theme,
+                    legends,
+                    lit.intensity,
+                );
+            }
+        }
+
+        if caps_on {
+            paint_caps_led(&mut self.pixmap, &metrics, layout);
+        }
+
+        // Resize affordance: only while the mouse is over the corner.
+        if grip_hot {
+            paint_resize_glow(&mut self.pixmap, &metrics);
+        }
+
+        if let Some(banner) = combo {
+            paint_combo_banner(
+                &mut self.pixmap,
+                &mut self.kb_glyphs,
+                &self.font,
+                &metrics,
+                theme,
+                banner,
+            );
+        }
+
+        if let Some(plate_text) = edit_plate {
+            paint_edit_plate(
+                &mut self.pixmap,
+                &mut self.kb_glyphs,
+                &self.font,
+                &metrics,
+                theme,
+                plate_text,
+            );
+        }
+
+        &self.pixmap
+    }
+
+    #[cfg(test)]
+    pub fn keyboard_base_builds(&self) -> usize {
+        self.kb_base_builds
+    }
 }
 
 /// One keycap ready to draw, as computed by the overlay's keycap state machine.
@@ -364,7 +539,7 @@ fn vertical_start(anchor: Anchor, canvas_h: f32, keycap_h: f32) -> f32 {
 }
 
 /// Build a `Color` from a straight RGBA tuple, scaling its alpha by `opacity`.
-fn rgba_with_opacity(rgba: [u8; 4], opacity: f32) -> Color {
+pub(super) fn rgba_with_opacity(rgba: [u8; 4], opacity: f32) -> Color {
     let a = (rgba[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
     Color::from_rgba8(rgba[0], rgba[1], rgba[2], a)
 }
@@ -427,7 +602,15 @@ fn draw_handle(pixmap: &mut Pixmap, x: f32, y: f32) {
     }
 }
 
-fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+pub(super) fn fill_round_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    color: Color,
+) {
     let Some(path) = round_rect_path(x, y, w, h, r) else {
         return;
     };
@@ -443,7 +626,7 @@ fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, 
     );
 }
 
-fn stroke_round_rect(
+pub(super) fn stroke_round_rect(
     pixmap: &mut Pixmap,
     x: f32,
     y: f32,
@@ -472,7 +655,7 @@ fn stroke_round_rect(
 /// Fill a rounded rectangle with a vertical gradient from `top` (at `y`) to
 /// `bottom` (at `y + h`). Falls back to a solid `top` fill if the gradient is
 /// degenerate (e.g. zero height).
-fn fill_round_rect_vgrad(
+pub(super) fn fill_round_rect_vgrad(
     pixmap: &mut Pixmap,
     x: f32,
     y: f32,
@@ -510,7 +693,7 @@ fn fill_round_rect_vgrad(
 
 /// Composite a coverage mask (one byte of alpha per pixel) onto the premultiplied
 /// pixmap using source-over blending, tinted `color` and scaled by `opacity`.
-fn composite_mask(
+pub(super) fn composite_mask(
     pixmap: &mut Pixmap,
     coverage: &[u8],
     mask_w: usize,
@@ -793,5 +976,220 @@ mod tests {
             hx + hw < canvas_w - MARGIN,
             "handle should not overrun the right margin"
         );
+    }
+
+    /// Renders a sample frame of Keyboard Mode ("compact-us" at scale 1.0 with
+    /// a multi-key chord + fading media/arrow keys + combo banner) and saves
+    /// a PNG to the system temp directory for visual inspection.
+    #[test]
+    fn render_keyboard_sample() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        let layout = crate::keyboard::default_layout();
+        let metrics = KeyboardMetrics::new(layout, 1.0, true);
+        let mut renderer = Renderer::new(metrics.canvas_w, metrics.canvas_h, 32).expect("renderer");
+        let theme = ThemeConfig::default();
+
+        let lit = [
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_LCONTROL))
+                    .unwrap(),
+                intensity: 1.0,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_LSHIFT))
+                    .unwrap(),
+                intensity: 1.0,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(b'T' as u16))
+                    .unwrap(),
+                intensity: 1.0,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_MEDIA_PLAY_PAUSE))
+                    .unwrap(),
+                intensity: 0.55,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_RIGHT))
+                    .unwrap(),
+                intensity: 0.40,
+            },
+        ];
+
+        let pixmap = renderer.render_keyboard(
+            layout,
+            1.0,
+            true,
+            &theme,
+            &lit,
+            false,
+            KeyLegends::Real,
+            None,
+            None,
+            false,
+            false,
+            false,
+            Some(ComboBanner {
+                text: "Ctrl+Shift+T",
+                opacity: 1.0,
+            }),
+            None,
+        );
+
+        let opaque = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(
+            opaque > 50_000,
+            "keyboard sample rendered too few pixels: {opaque}"
+        );
+
+        let path = std::env::temp_dir().join("keycast_keyboard_sample.png");
+        pixmap.save_png(&path).expect("save keyboard sample png");
+        println!("wrote keyboard sample render to {}", path.display());
+    }
+
+    /// Benchmarks 100 consecutive frames of Keyboard Mode at scale 1.0 with 5
+    /// illuminated keys and verifies both cache reuse (base built once) and
+    /// comfortable frame times (< 8 ms/frame even in debug builds).
+    #[test]
+    fn keyboard_100_frames_with_5_lit_keys_uses_cache_and_stays_fast() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        let layout = crate::keyboard::default_layout();
+        let metrics = KeyboardMetrics::new(layout, 1.0, true);
+        let mut renderer = Renderer::new(metrics.canvas_w, metrics.canvas_h, 32).expect("renderer");
+        let mut theme = ThemeConfig::default();
+
+        let lit = [
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_LCONTROL))
+                    .unwrap(),
+                intensity: 1.0,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_LSHIFT))
+                    .unwrap(),
+                intensity: 1.0,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(b'T' as u16))
+                    .unwrap(),
+                intensity: 1.0,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_SPACE))
+                    .unwrap(),
+                intensity: 0.75,
+            },
+            LitKey {
+                index: layout
+                    .key_index_for_code(crate::keyboard::vk(VK_F10))
+                    .unwrap(),
+                intensity: 0.50,
+            },
+        ];
+
+        // Warm up the base cache on frame 0 so we measure steady-state frame rendering.
+        let _ = renderer.render_keyboard(
+            layout,
+            1.0,
+            true,
+            &theme,
+            &lit,
+            false,
+            KeyLegends::Real,
+            None,
+            None,
+            false,
+            false,
+            false,
+            Some(ComboBanner {
+                text: "Ctrl+Shift+T",
+                opacity: 1.0,
+            }),
+            None,
+        );
+        assert_eq!(renderer.keyboard_base_builds(), 1);
+
+        let start = Instant::now();
+        for i in 0..100 {
+            let fade = 1.0 - (i as f32 / 100.0) * 0.5;
+            let frame_lit = [
+                lit[0],
+                lit[1],
+                LitKey {
+                    index: lit[2].index,
+                    intensity: fade,
+                },
+                lit[3],
+                lit[4],
+            ];
+            let _ = renderer.render_keyboard(
+                layout,
+                1.0,
+                true,
+                &theme,
+                &frame_lit,
+                false,
+                KeyLegends::Real,
+                None,
+                None,
+                false,
+                false,
+                false,
+                Some(ComboBanner {
+                    text: "Ctrl+Shift+T",
+                    opacity: fade,
+                }),
+                None,
+            );
+        }
+        let elapsed = start.elapsed();
+        let avg = elapsed / 100;
+        println!(
+            "keyboard 100 frames (5 lit keys, scale 1.0): total {:?}, avg {:?}",
+            elapsed, avg
+        );
+
+        assert_eq!(
+            renderer.keyboard_base_builds(),
+            1,
+            "base pixmap must be built once and reused across frames"
+        );
+        assert!(
+            avg < Duration::from_millis(8),
+            "average frame time {avg:?} exceeded 8 ms budget"
+        );
+
+        // Changing the theme invalidates and rebuilds the cached base pixmap once.
+        theme.text = [255, 220, 180, 255];
+        let _ = renderer.render_keyboard(
+            layout,
+            1.0,
+            true,
+            &theme,
+            &lit,
+            false,
+            KeyLegends::Real,
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(renderer.keyboard_base_builds(), 2);
     }
 }
