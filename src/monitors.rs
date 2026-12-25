@@ -141,6 +141,34 @@ pub fn grid_cell_position(monitor: &Monitor, cell: u8, w: u32, h: u32) -> (i32, 
     (x, y)
 }
 
+/// Where to show a `size` window whose own top-left is `pos`, chosen when it
+/// measured `placed`: on each axis where it has grown since, shifted just
+/// enough to fit the monitor it is on (never past that monitor's top or left
+/// edge). An axis that hasn't grown stays where the user put it, even partly
+/// off-screen.
+pub fn fit_grown(
+    monitors: &[Monitor],
+    pos: (i32, i32),
+    size: (u32, u32),
+    placed: (u32, u32),
+) -> (i32, i32) {
+    let (mut x, mut y) = pos;
+    // The monitor under the middle of the window as it was placed (as it is
+    // now, when that size is unknown).
+    let (pw, ph) = if placed == (0, 0) { size } else { placed };
+    let cx = x + pw.min(size.0) as i32 / 2;
+    let cy = y + ph.min(size.1) as i32 / 2;
+    if let Some(m) = monitor_at(monitors, cx, cy).or_else(|| monitor_at(monitors, x, y)) {
+        if size.0 > placed.0 {
+            x = x.min(m.x + m.width as i32 - size.0 as i32).max(m.x);
+        }
+        if size.1 > placed.1 {
+            y = y.min(m.y + m.height as i32 - size.1 as i32).max(m.y);
+        }
+    }
+    (x, y)
+}
+
 /// Pick a sensible on-screen position for an overlay of `w`x`h`.
 ///
 /// If `(x, y)` already sits on a connected monitor it's kept as-is (and we report
@@ -198,6 +226,39 @@ mod tests {
             mon("P", 0, 0, 1920, 1200, true),
             mon("L", -1920, 0, 1920, 1080, false),
         ]
+    }
+
+    #[test]
+    fn fit_grown_shifts_only_the_axes_that_grew() {
+        let mons = vec![mon("P", 0, 0, 3840, 2160, true)];
+        let fit = |pos, size, placed| fit_grown(&mons, pos, size, placed);
+        assert_eq!(fit((2549, 100), (1350, 400), (915, 400)), (2490, 100));
+        assert_eq!(fit((2549, 100), (915, 400), (915, 400)), (2549, 100));
+        // Deliberately off the bottom: growing sideways leaves it there.
+        assert_eq!(fit((100, 2000), (1350, 400), (915, 400)), (100, 2000));
+        assert_eq!(fit((3500, 100), (915, 400), (915, 400)), (3500, 100));
+        // Larger than the monitor: top-left stays visible.
+        assert_eq!(fit((2549, 1900), (4000, 2500), (915, 400)), (0, 0));
+        // Unknown placed size: just make it fit.
+        assert_eq!(fit((3000, 2000), (915, 400), (0, 0)), (2925, 1760));
+    }
+
+    #[test]
+    fn fit_grown_uses_the_monitor_it_is_on_with_negative_coordinates() {
+        let mons = dual();
+        let fit = |pos, size| fit_grown(&mons, pos, size, (500, 300));
+        assert_eq!(fit((-600, 900), (900, 300)), (-900, 900));
+        assert_eq!(fit((-600, 700), (500, 500)), (-600, 580));
+        assert_eq!(fit((-1900, 10), (3000, 300)), (-1920, 10));
+    }
+
+    #[test]
+    fn fit_grown_unknown_size_picks_the_monitor_under_the_middle() {
+        let mons = dual();
+        // Just past the primary's left edge, most of it on the primary.
+        assert_eq!(fit_grown(&mons, (-10, 10), (900, 300), (0, 0)), (0, 10));
+        // Just above every monitor.
+        assert_eq!(fit_grown(&mons, (100, -10), (900, 300), (0, 0)), (100, 0));
     }
 
     #[test]

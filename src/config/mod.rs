@@ -7,6 +7,9 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use toml::Value;
+
+use crate::filter::FilterMode;
 
 mod schema;
 pub use schema::*;
@@ -73,42 +76,119 @@ impl Config {
         Ok(path)
     }
 
-    /// Load config from disk. If the file doesn't exist or is malformed,
-    /// returns defaults and writes them to disk so the user can edit them.
+    /// Load config for start-up. A missing file is created with defaults; see
+    /// [`Config::load_from`] for invalid files.
     pub fn load_or_default() -> Result<Self> {
-        let path = Self::path()?;
+        Ok(Self::load_from(&Self::path()?)?.config)
+    }
 
-        if !path.exists() {
-            log::info!("No config found at {}, creating defaults", path.display());
-            let cfg = Self::default();
-            cfg.save()?;
-            return Ok(cfg);
-        }
-
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-
-        match toml::from_str::<Self>(&text) {
-            Ok(cfg) => {
-                log::debug!("Config loaded from {}", path.display());
-                Ok(cfg)
+    /// Load `path`, creating it with defaults if it doesn't exist.
+    ///
+    /// An invalid value costs only that setting ([`FileState::Repaired`]). A
+    /// file that isn't TOML at all gives defaults ([`FileState::Unreadable`])
+    /// and is left alone: [`Config::save_to`] refuses to overwrite it.
+    pub fn load_from(path: &Path) -> Result<Loaded> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                log::info!("No config found at {}, creating defaults", path.display());
+                let config = Self::default();
+                config.save_to(path)?;
+                return Ok(Loaded {
+                    config,
+                    state: FileState::Valid,
+                });
             }
-            Err(e) => {
-                // Don't crash on a malformed config — fall back to defaults but warn loudly.
-                // The user's broken file stays on disk so they can fix it.
+            // Not UTF-8: as unusable as a syntax error.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 log::warn!(
-                    "Config at {} is malformed: {}. Using defaults.",
-                    path.display(),
-                    e
+                    "Config at {} is not text: {e}. Using defaults.",
+                    path.display()
                 );
-                Ok(Self::default())
+                return Ok(Loaded {
+                    config: Self::default(),
+                    state: FileState::Unreadable(e.to_string()),
+                });
             }
+            Err(e) => return Err(e).with_context(|| format!("Failed to read {}", path.display())),
+        };
+
+        let loaded = Self::parse(&text);
+        match &loaded.state {
+            FileState::Valid => log::debug!("Config loaded from {}", path.display()),
+            FileState::Repaired(fields) => log::warn!(
+                "Config at {}: invalid value in {}; using the default there",
+                path.display(),
+                fields.join(", ")
+            ),
+            FileState::Unreadable(e) => log::warn!(
+                "Config at {} is malformed: {e}. Using defaults; the file is left as it is.",
+                path.display()
+            ),
+        }
+        Ok(loaded)
+    }
+
+    /// Parse the text of a config file, keeping every setting that can be read.
+    pub fn parse(text: &str) -> Loaded {
+        let table = match toml::from_str::<toml::Table>(text) {
+            Ok(table) => table,
+            Err(e) => {
+                return Loaded {
+                    config: Self::default(),
+                    state: FileState::Unreadable(e.to_string()),
+                }
+            }
+        };
+        if let Ok(config) = Value::Table(table.clone()).try_into::<Self>() {
+            return Loaded {
+                config,
+                state: FileState::Valid,
+            };
+        }
+        let mut bad = Vec::new();
+        let readable: toml::Table = table
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let value = readable_part(&mut vec![key.clone()], value, &mut bad)?;
+                Some((key, value))
+            })
+            .collect();
+        match Value::Table(readable).try_into::<Self>() {
+            Ok(mut config) => {
+                // The default mode shows everything; when the chosen one can't
+                // be read, show the least.
+                if bad
+                    .iter()
+                    .any(|name| name == "filter.mode" || name == "filter")
+                {
+                    config.filter.mode = FilterMode::Hotkeys;
+                }
+                Loaded {
+                    config,
+                    state: FileState::Repaired(bad),
+                }
+            }
+            Err(e) => Loaded {
+                config: Self::default(),
+                state: FileState::Unreadable(e.to_string()),
+            },
         }
     }
 
-    /// Serialize and write the config to disk, creating parent directories as needed.
-    pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
+    /// Change the config file at `path`: load it, `apply` the change, save it.
+    /// Fails, writing nothing, when the file is unreadable.
+    pub fn update_at(path: &Path, apply: impl FnOnce(&mut Self)) -> Result<()> {
+        let mut config = Self::load_from(path)?.config;
+        apply(&mut config);
+        config.save_to(path)
+    }
+
+    /// Serialize and write the config to `path`, creating parent directories as
+    /// needed. A file that isn't valid TOML is never overwritten; one with
+    /// invalid values is first copied to `config.invalid.toml`.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        protect_existing(path)?;
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -117,7 +197,7 @@ impl Config {
 
         let text = toml::to_string_pretty(self).context("Failed to serialize config to TOML")?;
 
-        std::fs::write(&path, text)
+        std::fs::write(path, text)
             .with_context(|| format!("Failed to write {}", path.display()))?;
 
         log::debug!("Config saved to {}", path.display());
@@ -125,9 +205,133 @@ impl Config {
     }
 }
 
+/// A loaded config and how much of its file could be read.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: Config,
+    pub state: FileState,
+}
+
+/// How much of a config file could be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileState {
+    Valid,
+    /// These settings were invalid; everything else was kept.
+    Repaired(Vec<String>),
+    /// Not TOML: the config holds defaults and the file must not be overwritten.
+    Unreadable(String),
+}
+
+/// Whether `value`, alone at `path` in an otherwise empty file, can be read.
+fn fits(path: &[String], value: &Value) -> bool {
+    let nested = path.iter().rev().fold(value.clone(), |inner, key| {
+        Value::Table(std::iter::once((key.clone(), inner)).collect())
+    });
+    nested.try_into::<Config>().is_ok()
+}
+
+/// What can be read of the setting at `path`, adding to `bad` what can't.
+/// The privacy lists keep every readable entry, so that one bad entry never
+/// empties them; with none readable, the default list applies.
+fn readable_part(path: &mut Vec<String>, value: Value, bad: &mut Vec<String>) -> Option<Value> {
+    if fits(path, &value) {
+        return Some(value);
+    }
+    let name = path.join(".");
+    let list = matches!(
+        name.as_str(),
+        "filter.app_blocklist" | "filter.window_title_blocklist" | "filter.app_rules"
+    );
+    match value {
+        Value::Table(table) => {
+            let kept: toml::Table = table
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    path.push(key.clone());
+                    let value = readable_part(path, value, bad);
+                    path.pop();
+                    Some((key, value?))
+                })
+                .collect();
+            let kept = Value::Table(kept);
+            if fits(path, &kept) {
+                return Some(kept);
+            }
+        }
+        Value::Array(items) if list => {
+            bad.push(name);
+            let kept: Vec<Value> = items
+                .into_iter()
+                .filter_map(|mut item| {
+                    if fits(path, &Value::Array(vec![item.clone()])) {
+                        return Some(item);
+                    }
+                    // A rule with a bad action keeps its app, with the default.
+                    item.as_table_mut()?.remove("action");
+                    fits(path, &Value::Array(vec![item.clone()])).then_some(item)
+                })
+                .collect();
+            return (!kept.is_empty()).then_some(Value::Array(kept));
+        }
+        // `app_blocklist = "x.exe"`: block it besides the default list.
+        Value::String(entry) if list => {
+            let defaults = Value::try_from(Config::default()).ok()?;
+            let mut entries = defaults.get("filter")?.get(&path[1])?.as_array()?.clone();
+            entries.push(Value::String(entry));
+            bad.push(name);
+            let entries = Value::Array(entries);
+            return fits(path, &entries).then_some(entries);
+        }
+        _ => {}
+    }
+    bad.push(name);
+    None
+}
+
+/// Guard the file about to be overwritten: refuse if it isn't TOML, keep a copy
+/// if it has values that would be lost.
+fn protect_existing(path: &Path) -> Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("Failed to read {}", path.display())),
+    };
+    match std::str::from_utf8(&bytes).map(|text| Config::parse(text).state) {
+        Ok(FileState::Valid) => Ok(()),
+        Ok(FileState::Repaired(_)) => back_up(path, &bytes),
+        _ => anyhow::bail!("{} is not valid TOML; not overwriting it", path.display()),
+    }
+}
+
+/// Copy `bytes` to `config.invalid.toml` beside `path` (`config.invalid.2.toml`
+/// and so on if that holds something else).
+fn back_up(path: &Path, bytes: &[u8]) -> Result<()> {
+    for n in 1..1000 {
+        let suffix = if n == 1 {
+            "invalid.toml".to_string()
+        } else {
+            format!("invalid.{n}.toml")
+        };
+        let copy = path.with_extension(suffix);
+        match std::fs::read(&copy) {
+            Ok(existing) if existing == bytes => return Ok(()),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(&copy, bytes)
+                    .with_context(|| format!("Failed to write {}", copy.display()))?;
+                log::warn!("Kept a copy of the invalid config at {}", copy.display());
+                return Ok(());
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed to read {}", copy.display())),
+        }
+    }
+    anyhow::bail!("too many invalid config copies beside {}", path.display())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::{FilterMode, SmartAction};
 
     /// A unique temp directory for one test, removed on drop.
     struct TempDir(PathBuf);
@@ -143,6 +347,130 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn file(dir: &TempDir, text: &str) -> PathBuf {
+        let path = dir.0.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn one_bad_value_costs_only_that_value_and_keeps_a_copy() {
+        let dir = TempDir::new("bad_value");
+        let text = "[overlay]\nx = 640\nkeyboard_highlight = \"both\"\nduration_ms = \"long\"\n\
+                    keyboard_legends = \"mac\"\n[overlay.theme]\nlit_bg = 3\ntext = [1, 2, 3, 4]\n\
+                    [hotkeys]\nclear_overlay = \"F9\"\n";
+        let path = file(&dir, text);
+        let loaded = Config::load_from(&path).unwrap();
+        let FileState::Repaired(mut bad) = loaded.state else {
+            panic!("{:?}", loaded.state);
+        };
+        bad.sort();
+        assert_eq!(
+            bad,
+            [
+                "overlay.duration_ms",
+                "overlay.keyboard_highlight",
+                "overlay.theme.lit_bg"
+            ]
+        );
+        let cfg = loaded.config;
+        assert_eq!(cfg.overlay.x, 640);
+        assert_eq!(cfg.overlay.keyboard_legends, KeyLegends::Mac);
+        assert_eq!(cfg.overlay.keyboard_highlight, KeyHighlight::Fill);
+        assert_eq!(cfg.overlay.duration_ms, 1500);
+        assert_eq!(cfg.overlay.theme.text, [1, 2, 3, 4]);
+        assert_eq!(cfg.overlay.theme.lit_bg, ThemeConfig::default().lit_bg);
+        assert_eq!(cfg.hotkeys.clear_overlay, "F9");
+        assert_eq!(read(&path), text, "loading never writes");
+
+        Config::update_at(&path, |c| c.overlay.y = 7).unwrap();
+        let copy = dir.0.join("config.invalid.toml");
+        assert_eq!(read(&copy), text);
+        let saved = Config::load_from(&path).unwrap();
+        assert_eq!(saved.state, FileState::Valid);
+        assert_eq!((saved.config.overlay.x, saved.config.overlay.y), (640, 7));
+
+        // The same bad file again reuses the copy; another one gets its own.
+        std::fs::write(&path, text).unwrap();
+        Config::update_at(&path, |_| {}).unwrap();
+        assert!(!dir.0.join("config.invalid.2.toml").exists());
+        let other = "[overlay]\nx = \"left\"\n";
+        std::fs::write(&path, other).unwrap();
+        Config::update_at(&path, |_| {}).unwrap();
+        assert_eq!(read(&copy), text);
+        assert_eq!(read(&dir.0.join("config.invalid.2.toml")), other);
+    }
+
+    #[test]
+    fn syntax_errors_are_never_overwritten() {
+        let dir = TempDir::new("syntax");
+        let broken = "[overlay]\nx = 640\ny = = 2\n";
+        let path = file(&dir, broken);
+        let loaded = Config::load_from(&path).unwrap();
+        assert!(matches!(loaded.state, FileState::Unreadable(_)));
+        assert_eq!(loaded.config.overlay.x, 100);
+        assert!(Config::update_at(&path, |c| c.overlay.x = 1).is_err());
+        assert!(Config::default().save_to(&path).is_err());
+        assert_eq!(read(&path), broken);
+
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(Config::default().save_to(&path).is_err());
+    }
+
+    #[test]
+    fn missing_file_is_created_with_defaults() {
+        let dir = TempDir::new("missing");
+        let path = dir.0.join("sub").join("config.toml");
+        assert_eq!(Config::load_from(&path).unwrap().state, FileState::Valid);
+        assert_eq!(Config::parse(&read(&path)).state, FileState::Valid);
+    }
+
+    #[test]
+    fn bad_privacy_values_never_weaken_what_is_readable() {
+        let cfg = Config::parse(
+            "[filter]\nmode = \"smart\"\napp_blocklist = [\"secret.exe\", 5]\n\
+             window_title_blocklist = [\"Password\", false]\nsmart_default = \"loud\"\n\
+             app_rules = [{ app = \"a.exe\", action = \"loud\" }, { app = 3 }, \
+             { app = \"b.exe\", action = \"show\" }]\n",
+        )
+        .config;
+        assert_eq!(cfg.filter.mode, FilterMode::Smart);
+        assert_eq!(cfg.filter.app_blocklist, ["secret.exe"]);
+        assert_eq!(cfg.filter.window_title_blocklist, ["Password"]);
+        assert_eq!(cfg.filter.smart_default, SmartAction::Hotkeys);
+        let rules: Vec<_> = cfg
+            .filter
+            .app_rules
+            .iter()
+            .map(|r| (r.app.as_str(), r.action))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("a.exe", SmartAction::Hotkeys),
+                ("b.exe", SmartAction::Show)
+            ]
+        );
+
+        let defaults = FilterConfig::default().app_blocklist;
+        for unreadable in ["app_blocklist = 5", "app_blocklist = [1, 2]"] {
+            let cfg = Config::parse(&format!("[filter]\nmode = \"hotkeys\"\n{unreadable}\n"));
+            assert_eq!(cfg.config.filter.app_blocklist, defaults, "{unreadable}");
+            assert_eq!(cfg.config.filter.mode, FilterMode::Hotkeys);
+        }
+        let cfg = Config::parse("[filter]\napp_blocklist = \"secret.exe\"\n").config;
+        assert_eq!(cfg.filter.app_blocklist.len(), defaults.len() + 1);
+        assert!(cfg.filter.app_blocklist.contains(&"secret.exe".to_string()));
+
+        let cfg = Config::parse("filter = 3\n[overlay]\nx = 9\n").config;
+        assert_eq!(cfg.filter.app_blocklist, defaults);
+        assert_eq!(cfg.overlay.x, 9);
     }
 
     #[test]
@@ -288,5 +616,16 @@ mode = "hotkeys"
             let parsed: Config = toml::from_str(&serialized).unwrap();
             assert_eq!(parsed.overlay.keyboard_highlight, value);
         }
+    }
+
+    #[test]
+    fn unreadable_filter_mode_shows_the_least() {
+        for text in ["[filter]\nmode = \"hotkey\"\n", "filter = \"smart\"\n"] {
+            let loaded = Config::parse(text);
+            assert!(matches!(loaded.state, FileState::Repaired(_)), "{text}");
+            assert_eq!(loaded.config.filter.mode, FilterMode::Hotkeys, "{text}");
+            assert!(!loaded.config.filter.app_blocklist.is_empty());
+        }
+        assert_eq!(Config::parse("").config.filter.mode, FilterMode::All);
     }
 }

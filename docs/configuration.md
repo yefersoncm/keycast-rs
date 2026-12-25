@@ -4,8 +4,10 @@
 
 Configuration lives at `%APPDATA%\KeyCast\config.toml` and is auto-created on
 first run. You can edit it by hand or via the settings window (tray icon →
-**Ajustes…**), which autosaves to the same file. KeyCast tolerates malformed
-files and falls back to defaults rather than crashing. Nearly every overlay
+**Ajustes…**), which autosaves to the same file. An invalid value only resets
+that setting (KeyCast logs a warning and, before its next save, copies your file
+to `config.invalid.toml`); with a TOML syntax error KeyCast starts with defaults
+(or keeps the settings in use, if running) and never overwrites the file. Nearly every overlay
 setting — position/grid/monitor, font size, duration, max keys, drag toggle,
 **colors, geometry, animation timings, modifier coalescing, persistent-keys
 mode, the privacy blocklists (app + window-title), and `label_mode` /
@@ -49,6 +51,7 @@ location is shown in *Settings → General*.
 | `keyboard_numpad` | `auto` | Numeric keypad on the generic keyboards: `auto` (appears on first keypad use), `show`, or `hide`. |
 | `keyboard_numpad_detected` | `false` | Set by KeyCast once a keypad key has been pressed, so `auto` keeps showing the keypad. |
 | `keyboard_auto_layout` | `""` | Last layout picked by `auto`; written by KeyCast, not meant to be edited. |
+| `placed_size` | `[0, 0]` | Keyboard size when `x`/`y` were last chosen; written by KeyCast, so a grown keyboard can be shown inside the screen without changing your position. |
 | `keyboard_scale` | `1.0` | Scale factor (`0.5`–`4.0`, saved with two decimals) for the on-screen keyboard canvas; also changed by resizing from the bottom-right corner. |
 | `keyboard_show_combo` | `true` | Show the latest key/chord label (e.g. `Ctrl+Shift+T`) in a banner above the on-screen keyboard. |
 | `keyboard_max_keys` | `1` | How many of the latest keys/chords that banner shows (`1`–`20`), oldest on the left, each fading on its own; those that do not fit the keyboard's width are left out. With more than one, `count_taps` and `coalesce_modifiers` apply as in `keys` mode. |

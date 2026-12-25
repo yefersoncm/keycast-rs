@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::config::{
-    Anchor, Config, DisplayMode, KeyHighlight, KeyLegends, LabelMode, NumpadMode, OverlayConfig,
-    RgbEffect, KEYBOARD_MAX_KEYS_MAX, KEYBOARD_RGB_SPEED_MAX, KEYBOARD_RGB_SPEED_MIN,
-    KEYBOARD_SCALE_MAX, KEYBOARD_SCALE_MIN,
+    Anchor, Config, DisplayMode, FileState, KeyHighlight, KeyLegends, LabelMode, NumpadMode,
+    OverlayConfig, RgbEffect, KEYBOARD_MAX_KEYS_MAX, KEYBOARD_RGB_SPEED_MAX,
+    KEYBOARD_RGB_SPEED_MIN, KEYBOARD_SCALE_MAX, KEYBOARD_SCALE_MIN,
 };
 use crate::filter::{AppRule, FilterMode, SmartAction};
 use crate::monitors::{self, Monitor};
@@ -25,6 +25,9 @@ use crate::monitors::{self, Monitor};
 /// How long after the last edit we wait before writing to disk. Debounces slider
 /// drags so we don't rewrite `config.toml` dozens of times per second.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+const UNREADABLE_STATUS: &str =
+    "config.toml no se puede leer: no se guardará nada. Corrígelo y vuelve a abrir Ajustes.";
 
 /// Launch the settings window. Blocks until the window is closed.
 pub fn run() -> Result<()> {
@@ -153,6 +156,9 @@ struct SettingsApp {
     /// Optional override for the config file path (used by unit tests; `None`
     /// resolves `Config::path()` on each save).
     save_path: Option<PathBuf>,
+    /// The file couldn't be read when the window opened, so `config` holds
+    /// defaults that must never replace it.
+    unreadable: bool,
     /// True while there are unsaved edits waiting out the debounce window.
     dirty: bool,
     /// When the most recent edit happened (drives the debounce).
@@ -170,7 +176,16 @@ struct SettingsApp {
 
 impl SettingsApp {
     fn new() -> Self {
-        let config = Config::load_or_default().unwrap_or_default();
+        let (config, unreadable) = match Config::path().and_then(|p| Config::load_from(&p)) {
+            Ok(l) => {
+                let unreadable = matches!(l.state, FileState::Unreadable(_));
+                (l.config, unreadable)
+            }
+            Err(e) => {
+                log::warn!("Could not load the config: {e}");
+                (Config::default(), true)
+            }
+        };
         let monitors = monitors::enumerate().unwrap_or_default();
         let styles = crate::overlay::styles::available()
             .iter()
@@ -188,9 +203,14 @@ impl SettingsApp {
             last_position,
             position_edits: PositionEdits::default(),
             save_path: None,
+            unreadable,
             dirty: false,
             last_edit: Instant::now(),
-            status: "Sin cambios".into(),
+            status: if unreadable {
+                UNREADABLE_STATUS.into()
+            } else {
+                "Sin cambios".into()
+            },
             section: Section::General,
             autostart: crate::autostart::is_enabled(),
             autostart_error: None,
@@ -474,6 +494,11 @@ impl SettingsApp {
     /// position fields from disk first so drags persisted by the overlay
     /// process aren't clobbered.
     fn save_now(&mut self) {
+        if self.unreadable {
+            self.dirty = false;
+            self.status = UNREADABLE_STATUS.into();
+            return;
+        }
         self.record_position_edits();
         let path = match &self.save_path {
             Some(p) => Ok(p.clone()),
@@ -1154,8 +1179,11 @@ fn read_config_from(path: &Path) -> Result<Option<Config>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let cfg: Config = toml::from_str(&text)?;
-    Ok(Some(cfg))
+    let loaded = Config::parse(&text);
+    if let FileState::Unreadable(e) = loaded.state {
+        anyhow::bail!("{e}");
+    }
+    Ok(Some(loaded.config))
 }
 
 /// Re-read unedited overlay position fields from `path`, merge them into a
@@ -1176,12 +1204,15 @@ fn save_config_preserving_position(
         // whether a keypad was used) is never edited here: keep the disk's.
         staged.overlay.keyboard_auto_layout = disk.overlay.keyboard_auto_layout.clone();
         staged.overlay.keyboard_numpad_detected = disk.overlay.keyboard_numpad_detected;
+        staged.overlay.placed_size = disk.overlay.placed_size;
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    // A position typed here is chosen at the size these settings give.
+    if position_edits.x || position_edits.y {
+        let (w, h) = crate::overlay::canvas_size_for(&staged.overlay);
+        staged.overlay.placed_size = [w, h];
     }
     let text = toml::to_string_pretty(&staged)?;
-    std::fs::write(path, &text)?;
+    staged.save_to(path)?;
 
     *config = staged;
     *last_position = PositionFields::from_overlay(&config.overlay);
@@ -1227,6 +1258,7 @@ mod tests {
             last_position,
             position_edits: PositionEdits::default(),
             save_path: Some(path),
+            unreadable: false,
             dirty: false,
             last_edit: Instant::now(),
             status: String::new(),
@@ -1369,6 +1401,52 @@ mod tests {
         assert_eq!(saved.overlay.x, 810);
         assert_eq!(saved.overlay.y, 320);
         assert_eq!(saved.overlay.monitor_id, r"\\.\DISPLAY2");
+    }
+
+    #[test]
+    fn a_position_edited_here_records_the_size_it_was_chosen_at() {
+        let tmp = TempConfigFile::new("placed_size");
+        let mut initial = Config::default();
+        initial.overlay.display_mode = DisplayMode::Keyboard;
+        initial.overlay.placed_size = [10, 10];
+        std::fs::write(&tmp.0, toml::to_string_pretty(&initial).unwrap()).unwrap();
+        let mut app = test_app(initial, tmp.0.clone());
+        app.config.overlay.x = 3000;
+        app.config.overlay.keyboard_scale = 2.0;
+        app.flush_pending_save();
+
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        let (w, h) = crate::overlay::canvas_size_for(&saved.overlay);
+        assert_eq!(saved.overlay.placed_size, [w, h]);
+    }
+
+    #[test]
+    fn a_bad_value_on_disk_is_copied_before_saving() {
+        let tmp = TempConfigFile::new("bad_value_copy");
+        let bad = "[overlay]\nx = 640\nkeyboard_highlight = \"both\"\n";
+        std::fs::write(&tmp.0, bad).unwrap();
+        let mut app = test_app(Config::default(), tmp.0.clone());
+        app.config.overlay.font_size = 46;
+        app.flush_pending_save();
+
+        let saved = read_config_from(&tmp.0).unwrap().unwrap();
+        assert_eq!((saved.overlay.font_size, saved.overlay.x), (46, 640));
+        let copy = tmp.0.with_extension("invalid.toml");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), bad);
+    }
+
+    #[test]
+    fn defaults_standing_in_for_an_unreadable_file_are_never_saved() {
+        let tmp = TempConfigFile::new("opened_unreadable");
+        let mut app = test_app(Config::default(), tmp.0.clone());
+        app.unreadable = true;
+        // Fixed by hand while the window is open.
+        let fixed = "[filter]\napp_blocklist = [\"secret.exe\"]\n";
+        std::fs::write(&tmp.0, fixed).unwrap();
+        app.config.overlay.font_size = 46;
+        app.flush_pending_save();
+        assert_eq!(std::fs::read_to_string(&tmp.0).unwrap(), fixed);
+        assert_eq!(app.status, UNREADABLE_STATUS);
     }
 
     #[test]

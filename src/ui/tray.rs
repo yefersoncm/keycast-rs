@@ -9,7 +9,7 @@
 //!   - "Editar posición" and "Ajustes…".
 //!   - "Salir": quits the app cleanly.
 //!
-//! Right-clicking the on-screen keyboard's top bar opens this same menu there
+//! Right-clicking the on-screen keyboard opens this same menu there
 //! (see [`Tray::show_context_menu`]).
 //!
 //! The tray icon and its menu items hold `Rc`s, so they are not `Send`; they

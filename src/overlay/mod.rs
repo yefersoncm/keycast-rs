@@ -38,8 +38,8 @@ use windows_sys::Win32::Foundation::HWND;
 
 use crate::config::{
     sanitize_keyboard_max_keys, sanitize_keyboard_rgb_brightness, sanitize_keyboard_rgb_speed,
-    sanitize_keyboard_scale, Anchor, DisplayMode, HotkeysConfig, KeyHighlight, KeyLegends,
-    OverlayConfig, RgbEffect,
+    sanitize_keyboard_scale, Anchor, DisplayMode, FileState, HotkeysConfig, KeyHighlight,
+    KeyLegends, OverlayConfig, RgbEffect,
 };
 use crate::events::{KeyId, LabelOptions, Modifiers, RenderCommand};
 use crate::filter::Filter;
@@ -88,21 +88,26 @@ pub fn canvas_size_for(config: &OverlayConfig) -> (u32, u32) {
     }
 }
 
-/// Save something the overlay learned by itself (which keyboard `"auto"` is,
-/// that a keypad was used) into `config.toml`, leaving the rest of the file as
-/// it is on disk. Tests never write the real config file.
-fn save_learned_setting(what: &str, apply: impl FnOnce(&mut OverlayConfig)) {
+#[cfg(test)]
+thread_local! {
+    /// What [`save_setting`] was asked to save in this test.
+    static SAVES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Save one change of the overlay's (a tray choice, a drag, something it
+/// learned) into `config.toml`, leaving the rest of the file as it is on disk.
+/// An unreadable file is left alone. Tests never write the real config file.
+fn save_setting(what: &str, apply: impl FnOnce(&mut OverlayConfig)) {
+    #[cfg(test)]
+    SAVES.with(|saves| saves.borrow_mut().push(what.to_string()));
     if cfg!(test) {
         return;
     }
-    match crate::config::Config::load_or_default() {
-        Ok(mut cfg) => {
-            apply(&mut cfg.overlay);
-            if let Err(e) = cfg.save() {
-                log::error!("Failed to save {what}: {e}");
-            }
-        }
-        Err(e) => log::error!("Failed to load config to save {what}: {e}"),
+    let saved = crate::config::Config::path()
+        .and_then(|path| crate::config::Config::update_at(&path, |cfg| apply(&mut cfg.overlay)));
+    match saved {
+        Ok(()) => log::debug!("Saved {what}"),
+        Err(e) => log::error!("Failed to save {what}: {e}"),
     }
 }
 
@@ -342,6 +347,17 @@ struct OverlayApp {
     /// Active canvas dimensions in pixels (mode- and scale-dependent).
     canvas_w: u32,
     canvas_h: u32,
+    /// Where the window is shown when growing made it stick out of its monitor
+    /// (`None`: at `config.x/y`, the user's own position, which is what's saved).
+    shifted: Option<(i32, i32)>,
+    /// `x`/`y` as last read from or written to `config.toml`, to notice a
+    /// position chosen there.
+    saved_pos: (i32, i32),
+    /// Applying a reloaded file that has invalid values: don't write it.
+    repaired_reload: bool,
+    /// Monitors to use instead of the real ones.
+    #[cfg(test)]
+    fake_monitors: Vec<monitors::Monitor>,
     /// Effective content anchor for the current frame: the configured anchor in
     /// free mode, or `Center` when positioned on a grid cell (keys centered).
     anchor: Anchor,
@@ -409,8 +425,10 @@ struct OverlayApp {
     battery_percent_until: Option<Instant>,
     /// Cursor-to-overlay offset captured when a drag starts.
     drag_offset: (i32, i32),
-    /// Overlay position when the drag started, to detect whether it actually moved.
+    /// Shown position when the drag started, to detect whether it actually moved.
     drag_start: (i32, i32),
+    /// The user's own position when the drag started.
+    drag_own: (i32, i32),
     /// Instant captured when the drag started. While `Some`, the fade-out math
     /// reads this as `now` so the row (and therefore the handle anchored to it)
     /// can't disappear mid-drag. Cleared on release; we then shift every
@@ -481,7 +499,17 @@ impl OverlayApp {
                     .to_string();
         }
         let (canvas_w, canvas_h) = canvas_size_for(&config);
+        // Keycaps mode's mostly empty window may well hang off the screen on
+        // purpose: with no recorded size, take it as placed like this.
+        if config.placed_size == [0, 0] && config.display_mode == DisplayMode::Keys {
+            config.placed_size = [canvas_w, canvas_h];
+        }
         Self {
+            shifted: None,
+            saved_pos: (config.x, config.y),
+            repaired_reload: false,
+            #[cfg(test)]
+            fake_monitors: Vec::new(),
             anchor: config.anchor,
             config,
             canvas_w,
@@ -512,6 +540,7 @@ impl OverlayApp {
             battery_percent_until: None,
             drag_offset: (0, 0),
             drag_start: (0, 0),
+            drag_own: (0, 0),
             drag_freeze_at: None,
             resizing: None,
             kb_minimized: false,
@@ -534,6 +563,35 @@ impl OverlayApp {
             edit_mode: false,
             edit_monitors: Vec::new(),
         }
+    }
+
+    /// Top-left corner of the window as shown on screen.
+    fn pos(&self) -> (i32, i32) {
+        self.shifted.unwrap_or((self.config.x, self.config.y))
+    }
+
+    fn monitors(&self) -> Result<Vec<monitors::Monitor>> {
+        #[cfg(test)]
+        if !self.fake_monitors.is_empty() {
+            return Ok(self.fake_monitors.clone());
+        }
+        monitors::enumerate()
+    }
+
+    /// Recompute [`Self::shifted`] for the current size and own position. A
+    /// window being dragged or resized stays under the mouse.
+    fn fit_on_screen(&mut self, mons: &[monitors::Monitor]) {
+        if self.dragging || self.resizing.is_some() {
+            return;
+        }
+        let own = (self.config.x, self.config.y);
+        let [w, h] = self.config.placed_size;
+        let shown = if (1..=9).contains(&self.config.grid_cell) {
+            own
+        } else {
+            monitors::fit_grown(mons, own, (self.canvas_w, self.canvas_h), (w, h))
+        };
+        self.shifted = (shown != own).then_some(shown);
     }
 
     /// Drain pressed global-hotkey events and act on them. Mirrors `poll_tray`:
@@ -583,15 +641,7 @@ impl OverlayApp {
             let mut new = self.config.clone();
             new.display_mode = mode;
             self.apply_config(new);
-            match crate::config::Config::load_or_default() {
-                Ok(mut cfg) => {
-                    cfg.overlay.display_mode = mode;
-                    if let Err(e) = cfg.save() {
-                        log::error!("Failed to save display mode: {e}");
-                    }
-                }
-                Err(e) => log::error!("Failed to load config to save display mode: {e}"),
-            }
+            save_setting("the display mode", |o| o.display_mode = mode);
         }
         // Also after a click on the item already checked, which muda unchecked.
         if let Some(tray) = &self.tray {
@@ -606,15 +656,7 @@ impl OverlayApp {
             self.config.keyboard_highlight = highlight;
             self.last_empty = false;
             self.request_redraw();
-            match crate::config::Config::load_or_default() {
-                Ok(mut cfg) => {
-                    cfg.overlay.keyboard_highlight = highlight;
-                    if let Err(e) = cfg.save() {
-                        log::error!("Failed to save key highlight: {e}");
-                    }
-                }
-                Err(e) => log::error!("Failed to load config to save key highlight: {e}"),
-            }
+            save_setting("the key highlight", |o| o.keyboard_highlight = highlight);
         }
         // Also after a click on the item already checked, which muda unchecked.
         if let Some(tray) = &self.tray {
@@ -630,15 +672,7 @@ impl OverlayApp {
             self.kb_ripples.clear();
             self.last_empty = false;
             self.request_redraw();
-            match crate::config::Config::load_or_default() {
-                Ok(mut cfg) => {
-                    cfg.overlay.keyboard_rgb = effect;
-                    if let Err(e) = cfg.save() {
-                        log::error!("Failed to save RGB effect: {e}");
-                    }
-                }
-                Err(e) => log::error!("Failed to load config to save RGB effect: {e}"),
-            }
+            save_setting("the RGB effect", |o| o.keyboard_rgb = effect);
         }
         // Also after a click on the item already checked, which muda unchecked.
         if let Some(tray) = &self.tray {
@@ -831,6 +865,7 @@ impl OverlayApp {
             self.config.monitor_id = id;
             self.anchor = self.config.anchor;
         }
+        self.fit_on_screen(mons);
     }
 
     /// Re-check the monitor layout (throttled) and, if it changed — a monitor
@@ -876,13 +911,52 @@ impl OverlayApp {
         }
         self.config_mtime = mtime;
 
-        match crate::config::Config::load_or_default() {
-            Ok(cfg) => {
-                self.telemetry.update_from_config(&cfg.telemetry);
-                self.apply_filter(&cfg.filter);
-                self.apply_config(cfg.overlay);
+        let path = path.to_path_buf();
+        self.reload_config(&path);
+    }
+
+    /// Apply the config file at `path`; while it is unreadable, keep the
+    /// settings in use.
+    fn reload_config(&mut self, path: &std::path::Path) {
+        let (mut cfg, bad) = match crate::config::Config::load_from(path) {
+            Ok(loaded) => match loaded.state {
+                FileState::Valid => (loaded.config, Vec::new()),
+                FileState::Repaired(bad) => (loaded.config, bad),
+                FileState::Unreadable(_) => return,
+            },
+            Err(e) => {
+                log::warn!("Live config reload failed: {e}");
+                return;
             }
-            Err(e) => log::warn!("Live config reload failed: {e}"),
+        };
+        self.telemetry.update_from_config(&cfg.telemetry);
+        self.apply_filter(&cfg.filter);
+
+        // An invalid position doesn't send the window to the default one.
+        let lost = |field: &str| bad.iter().any(|b| b == "overlay" || b == field);
+        if lost("overlay.x") {
+            cfg.overlay.x = self.saved_pos.0;
+        }
+        if lost("overlay.y") {
+            cfg.overlay.y = self.saved_pos.1;
+        }
+
+        // A position chosen in Settings or in the file is the user's own, at
+        // the size the window has with it.
+        let pos = (cfg.overlay.x, cfg.overlay.y);
+        let moved = pos != self.saved_pos;
+        if moved {
+            self.saved_pos = pos;
+            let (w, h) = canvas_size_for(&cfg.overlay);
+            cfg.overlay.placed_size = [w, h];
+        }
+        // Reloading a file with invalid values never writes it back.
+        self.repaired_reload = !bad.is_empty();
+        self.apply_config(cfg.overlay);
+        let repaired = std::mem::take(&mut self.repaired_reload);
+        if moved && !repaired {
+            let placed = self.config.placed_size;
+            save_setting("the placed size", |o| o.placed_size = placed);
         }
     }
 
@@ -905,7 +979,7 @@ impl OverlayApp {
     /// re-resolve placement, recreate the `LayeredWindow`/`Renderer` when the
     /// canvas size or font size changes, update click-through state, and push
     /// label/mode options to the logic thread's shared atomics.
-    fn apply_config(&mut self, new: OverlayConfig) {
+    fn apply_config(&mut self, mut new: OverlayConfig) {
         log::info!("Applying live config change");
         let old_mode = self.config.display_mode;
         let old_view = keyboard_view(&self.config);
@@ -915,7 +989,12 @@ impl OverlayApp {
         let old_rgb = self.config.keyboard_rgb;
         let old_click_through = self.effective_click_through();
         let old_size = (self.canvas_w, self.canvas_h);
+        let old_place = (self.config.x, self.config.y, self.config.grid_cell);
+        let old_shifted = self.shifted;
 
+        if new.placed_size == [0, 0] {
+            new.placed_size = self.config.placed_size;
+        }
         self.config = new;
         let new_view = keyboard_view(&self.config);
         let (new_w, new_h) = canvas_size_for(&self.config);
@@ -958,7 +1037,7 @@ impl OverlayApp {
             self.config.display_mode,
         );
 
-        match monitors::enumerate() {
+        match self.monitors() {
             Ok(mons) => {
                 self.monitor_sig = monitor_signature(&mons);
                 self.resolve_placement(&mons);
@@ -974,6 +1053,11 @@ impl OverlayApp {
         }
 
         let size_changed = (self.canvas_w, self.canvas_h) != old_size;
+        // Nothing about the placement changed: stay put (after a corner resize
+        // the window is left as dropped).
+        if !size_changed && (self.config.x, self.config.y, self.config.grid_cell) == old_place {
+            self.shifted = old_shifted;
+        }
         if size_changed {
             self.recreate_surfaces();
             self.last_empty = false;
@@ -1054,7 +1138,7 @@ impl OverlayApp {
             .with_resizable(false)
             .with_transparent(false) // we manage layering ourselves, not via DWM
             .with_inner_size(PhysicalSize::new(self.canvas_w, self.canvas_h))
-            .with_position(PhysicalPosition::new(self.config.x, self.config.y))
+            .with_position(PhysicalPosition::new(self.pos().0, self.pos().1))
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_skip_taskbar(true);
 
@@ -1100,8 +1184,8 @@ impl OverlayApp {
 
         log::info!(
             "Overlay ready at ({}, {}), {}x{} (mode={:?}, drag {})",
-            self.config.x,
-            self.config.y,
+            self.pos().0,
+            self.pos().1,
             self.canvas_w,
             self.canvas_h,
             self.config.display_mode,
@@ -1466,6 +1550,7 @@ impl OverlayApp {
         let rgb = self.rgb_frame(now);
         let lit_keys = self.lit_keys(now);
         let uppercase = self.uppercase();
+        let (x, y) = self.pos();
 
         let (Some(renderer), Some(layered)) = (self.renderer.as_mut(), self.layered.as_ref())
         else {
@@ -1483,13 +1568,8 @@ impl OverlayApp {
                 scroll: self.scroll_on,
             };
             if self.edit_mode {
-                let plate = edit_plate_text(
-                    self.config.x,
-                    self.config.y,
-                    self.canvas_w,
-                    self.canvas_h,
-                    &self.edit_monitors,
-                );
+                let plate =
+                    edit_plate_text(x, y, self.canvas_w, self.canvas_h, &self.edit_monitors);
                 let pixmap = renderer.render_keyboard(
                     layout,
                     numpad,
@@ -1510,7 +1590,7 @@ impl OverlayApp {
                     Some(&plate),
                 );
                 // SAFETY: pixmap matches the layered window's dimensions.
-                unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+                unsafe { layered.present(pixmap, x, y) };
                 self.last_empty = false;
                 return;
             }
@@ -1559,7 +1639,7 @@ impl OverlayApp {
                 renderer.pixmap()
             };
             // SAFETY: pixmap matches the layered window's dimensions.
-            unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+            unsafe { layered.present(pixmap, x, y) };
             self.last_empty = self.kb_keys.is_empty() && self.kb_combo.is_empty();
             return;
         }
@@ -1567,13 +1647,7 @@ impl OverlayApp {
         // Edit-position mode: draw a single centered instructional plate with
         // live coordinates instead of the normal keycaps.
         if self.edit_mode {
-            let text = edit_plate_text(
-                self.config.x,
-                self.config.y,
-                self.canvas_w,
-                self.canvas_h,
-                &self.edit_monitors,
-            );
+            let text = edit_plate_text(x, y, self.canvas_w, self.canvas_h, &self.edit_monitors);
             let style = (&self.config).into();
             let pixmap = renderer.render(
                 &[DrawItem {
@@ -1587,7 +1661,7 @@ impl OverlayApp {
                 &style,
             );
             // SAFETY: pixmap matches the layered window's dimensions.
-            unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+            unsafe { layered.present(pixmap, x, y) };
             self.last_empty = false;
             return;
         }
@@ -1622,7 +1696,7 @@ impl OverlayApp {
         let style = (&self.config).into();
         let pixmap = renderer.render(&items, self.anchor, self.config.drag_enabled, &style);
         // SAFETY: pixmap matches the layered window's dimensions.
-        unsafe { layered.present(pixmap, self.config.x, self.config.y) };
+        unsafe { layered.present(pixmap, x, y) };
         // Once the idle frame (handle, or transparent) is presented it persists,
         // so we can stop redrawing until the next event.
         self.last_empty = self.keycaps.is_empty();
@@ -1633,7 +1707,8 @@ impl OverlayApp {
     fn recreate_surfaces(&mut self) {
         if let Some(w) = &self.window {
             let _ = w.request_inner_size(PhysicalSize::new(self.canvas_w, self.canvas_h));
-            w.set_outer_position(PhysicalPosition::new(self.config.x, self.config.y));
+            let (x, y) = self.pos();
+            w.set_outer_position(PhysicalPosition::new(x, y));
             match raw_hwnd(w) {
                 Ok(hwnd) => {
                     self.layered = None;
@@ -1664,7 +1739,7 @@ impl OverlayApp {
     /// Persist the current overlay position to disk after a drag. Switches to
     /// free positioning (clears the grid cell) and records the monitor it ended on.
     fn persist_position(&mut self) {
-        if let Ok(mons) = monitors::enumerate() {
+        if let Ok(mons) = self.monitors() {
             let cx = self.config.x + self.canvas_w as i32 / 2;
             let cy = self.config.y + self.canvas_h as i32 / 2;
             if let Some(m) = monitors::monitor_at(&mons, cx, cy)
@@ -1674,25 +1749,19 @@ impl OverlayApp {
             }
         }
         self.config.grid_cell = 0;
+        self.config.placed_size = [self.canvas_w, self.canvas_h];
+        self.saved_pos = (self.config.x, self.config.y);
 
-        match crate::config::Config::load_or_default() {
-            Ok(mut cfg) => {
-                cfg.overlay.x = self.config.x;
-                cfg.overlay.y = self.config.y;
-                cfg.overlay.grid_cell = 0;
-                cfg.overlay.monitor_id = self.config.monitor_id.clone();
-                match cfg.save() {
-                    Ok(()) => log::info!(
-                        "Saved overlay position ({}, {}) on {}",
-                        self.config.x,
-                        self.config.y,
-                        self.config.monitor_id
-                    ),
-                    Err(e) => log::error!("Failed to save position: {e}"),
-                }
-            }
-            Err(e) => log::error!("Failed to load config to save position: {e}"),
-        }
+        let (x, y, placed) = (self.config.x, self.config.y, self.config.placed_size);
+        let monitor_id = self.config.monitor_id.clone();
+        log::info!("Saving overlay position ({x}, {y}) on {monitor_id}");
+        save_setting("the position", |o| {
+            o.x = x;
+            o.y = y;
+            o.placed_size = placed;
+            o.grid_cell = 0;
+            o.monitor_id = monitor_id;
+        });
     }
 
     /// Drive dragging by polling the global mouse state. Called periodically while
@@ -1706,7 +1775,7 @@ impl OverlayApp {
 
         if let Some((start_scale, start_dx)) = self.resizing {
             if down {
-                let dx = (cx - self.config.x).max(1);
+                let dx = (cx - self.pos().0).max(1);
                 let target = resize_scale(start_scale, start_dx, dx);
                 if (target - self.config.keyboard_scale).abs() >= 0.005 {
                     self.set_keyboard_scale(target);
@@ -1715,7 +1784,7 @@ impl OverlayApp {
                 self.resizing = None;
                 log::debug!("resize end: scale={}", self.config.keyboard_scale);
                 if (self.config.keyboard_scale - start_scale).abs() >= 0.005 {
-                    self.persist_keyboard_scale();
+                    self.finish_resize();
                 }
                 if self.edit_mode {
                     self.exit_edit_mode();
@@ -1773,7 +1842,7 @@ impl OverlayApp {
         }
 
         if drag_should_start(prev_down, down, || self.on_resize_grip(cx, cy)) {
-            let dx = (cx - self.config.x).max(1);
+            let dx = (cx - self.pos().0).max(1);
             self.resizing = Some((sanitize_keyboard_scale(self.config.keyboard_scale), dx));
             log::debug!("resize start: cursor ({cx}, {cy})");
             return;
@@ -1781,9 +1850,7 @@ impl OverlayApp {
 
         if self.dragging {
             if down {
-                self.config.x = cx - self.drag_offset.0;
-                self.config.y = cy - self.drag_offset.1;
-                self.request_redraw();
+                self.drag_to(cx, cy);
             } else {
                 // Drag ended. Unfreeze and advance every keycap's clock by the
                 // drag's duration so the fade-out continues from where it was
@@ -1803,26 +1870,72 @@ impl OverlayApp {
                         }
                     }
                 }
-                self.dragging = false;
-                let moved = (self.config.x, self.config.y) != self.drag_start;
-                log::debug!("drag end: moved={moved}");
-                if moved {
-                    self.persist_position();
-                }
+                self.end_drag();
                 // One-shot edit mode: releasing the button (moved or not) exits.
                 if self.edit_mode {
                     self.exit_edit_mode();
                 }
             }
         } else if drag_should_start(prev_down, down, || self.can_start_drag(cx, cy)) {
-            self.dragging = true;
-            self.drag_offset = (cx - self.config.x, cy - self.config.y);
-            self.drag_start = (self.config.x, self.config.y);
-            // Freeze the fade-out timeline; effective_now() returns this until
-            // the drag releases, so the handle's anchoring row stays on screen.
-            self.drag_freeze_at = Some(Instant::now());
-            log::debug!("drag start: cursor ({cx}, {cy})");
+            self.begin_drag(cx, cy);
         }
+    }
+
+    /// The context menu has just closed. If a left press closed it, that press
+    /// must not reach the keyboard's buttons (close, minimize...), but it may
+    /// drag the keyboard, so that moving it doesn't take a second try.
+    fn after_context_menu(&mut self, left_down: bool, cx: i32, cy: i32) {
+        self.prev_left_down = true;
+        if left_down && self.kb_hit(cx, cy) == Some(KbZone::Body) {
+            self.begin_drag(cx, cy);
+        }
+    }
+
+    fn begin_drag(&mut self, cx: i32, cy: i32) {
+        let (x, y) = self.pos();
+        self.dragging = true;
+        self.drag_offset = (cx - x, cy - y);
+        self.drag_start = (x, y);
+        self.drag_own = (self.config.x, self.config.y);
+        // Freeze the fade-out timeline; effective_now() returns this until
+        // the drag releases, so the handle's anchoring row stays on screen.
+        self.drag_freeze_at = Some(Instant::now());
+        log::debug!("drag start: cursor ({cx}, {cy})");
+    }
+
+    /// Follow the cursor. Until it moves, a shifted window keeps its own
+    /// position, so a mere click changes nothing.
+    fn drag_to(&mut self, cx: i32, cy: i32) {
+        let to = (cx - self.drag_offset.0, cy - self.drag_offset.1);
+        if to != self.pos() {
+            (self.config.x, self.config.y) = to;
+            self.shifted = None;
+        }
+        self.request_redraw();
+    }
+
+    /// Where it was dropped becomes the user's own position.
+    fn end_drag(&mut self) {
+        self.dragging = false;
+        let moved = self.pos() != self.drag_start;
+        log::debug!("drag end: moved={moved}");
+        if moved {
+            self.persist_position();
+        } else {
+            // No net movement: the own position and any shift stay.
+            (self.config.x, self.config.y) = self.drag_own;
+            self.shifted = (self.drag_start != self.drag_own).then_some(self.drag_start);
+        }
+    }
+
+    /// Save the scale chosen with the grip. A window resized at its own
+    /// position is now placed at this size; a shifted one stays shown where it
+    /// is until its size next changes.
+    fn finish_resize(&mut self) {
+        if self.shifted.is_none() {
+            self.config.placed_size = [self.canvas_w, self.canvas_h];
+        }
+        self.persist_keyboard_scale();
     }
 
     /// Whether a drag may start at `(cx, cy)`: in edit mode the whole overlay
@@ -1838,10 +1951,8 @@ impl OverlayApp {
             return self.kb_hit(cx, cy).is_some();
         }
         if self.edit_mode {
-            cx >= self.config.x
-                && cx < self.config.x + self.canvas_w as i32
-                && cy >= self.config.y
-                && cy < self.config.y + self.canvas_h as i32
+            let (x, y) = self.pos();
+            cx >= x && cx < x + self.canvas_w as i32 && cy >= y && cy < y + self.canvas_h as i32
         } else {
             self.cursor_on_handle(cx, cy)
         }
@@ -1856,7 +1967,8 @@ impl OverlayApp {
     /// `None` when it is outside the visible body (or not in Keyboard Mode
     /// with drag or edit mode on). Folded, only the top bar is visible.
     fn kb_hit(&self, cx: i32, cy: i32) -> Option<KbZone> {
-        self.kb_hit_canvas((cx - self.config.x) as f32, (cy - self.config.y) as f32)
+        let (x, y) = self.pos();
+        self.kb_hit_canvas((cx - x) as f32, (cy - y) as f32)
     }
 
     /// Like [`Self::kb_hit`], but with a point in canvas coordinates (pixels
@@ -1909,30 +2021,13 @@ impl OverlayApp {
         inside(m.body_rect()).then_some(KbZone::Body)
     }
 
-    /// Whether the canvas point is on the keyboard's top bar (its icons
-    /// included), under the same conditions as [`Self::kb_hit`].
-    fn on_top_bar_canvas(&self, px: f32, py: f32) -> bool {
-        if self.kb_hit_canvas(px, py).is_none() {
-            return false;
-        }
-        let (layout, numpad) = keyboard_view(&self.config);
-        let m = KeyboardMetrics::new(
-            layout,
-            numpad,
-            self.config.keyboard_scale,
-            self.config.keyboard_show_combo,
-        );
-        let (x, y, w, _) = m.ridge_rect();
-        px >= x && px < x + w && py >= y && py < y + m.top_ridge_h
-    }
-
     /// Whether this right-button event at the canvas point opens the context
-    /// menu: on release over the top bar, and not in the middle of a drag or
-    /// resize. Those need the left button held (`left_down`): without it, a
+    /// menu: on release anywhere on the visible keyboard, and not in the middle
+    /// of a drag or resize. Those need the left button held (`left_down`): without it, a
     /// leftover drag state must not keep the menu from opening.
     fn opens_context_menu(&self, state: ElementState, left_down: bool, px: f32, py: f32) -> bool {
         let moving = left_down && (self.dragging || self.resizing.is_some());
-        state == ElementState::Released && !moving && self.on_top_bar_canvas(px, py)
+        state == ElementState::Released && !moving && self.kb_hit_canvas(px, py).is_some()
     }
 
     /// Open the tray's menu at the cursor.
@@ -1998,29 +2093,16 @@ impl OverlayApp {
         self.config.keyboard_legends = legends;
         self.last_empty = false;
         self.request_redraw();
-        match crate::config::Config::load_or_default() {
-            Ok(mut cfg) => {
-                cfg.overlay.keyboard_legends = legends;
-                if let Err(e) = cfg.save() {
-                    log::error!("Failed to save keyboard legends: {e}");
-                }
-            }
-            Err(e) => log::error!("Failed to load config to save keyboard legends: {e}"),
-        }
+        save_setting("the keyboard legends", |o| o.keyboard_legends = legends);
     }
 
     /// Save the keyboard scale chosen with the resize grip.
     fn persist_keyboard_scale(&mut self) {
-        match crate::config::Config::load_or_default() {
-            Ok(mut cfg) => {
-                cfg.overlay.keyboard_scale = self.config.keyboard_scale;
-                match cfg.save() {
-                    Ok(()) => log::info!("Saved keyboard scale {:.2}", self.config.keyboard_scale),
-                    Err(e) => log::error!("Failed to save keyboard scale: {e}"),
-                }
-            }
-            Err(e) => log::error!("Failed to load config to save keyboard scale: {e}"),
-        }
+        let (scale, placed) = (self.config.keyboard_scale, self.config.placed_size);
+        save_setting("the keyboard scale", |o| {
+            o.keyboard_scale = scale;
+            o.placed_size = placed;
+        });
     }
 
     /// The layout `"auto"` stands for right now (see
@@ -2052,9 +2134,11 @@ impl OverlayApp {
         log::info!("Automatic keyboard layout: {id}");
         self.config.keyboard_auto_layout = id.to_string();
         self.keyboard_shape_changed();
-        save_learned_setting("the automatic keyboard layout", |o| {
-            o.keyboard_auto_layout = id.to_string();
-        });
+        if !self.repaired_reload {
+            save_setting("the automatic keyboard layout", |o| {
+                o.keyboard_auto_layout = id.to_string();
+            });
+        }
     }
 
     /// A numeric keypad key was pressed: from now on (with the keypad on
@@ -2063,7 +2147,7 @@ impl OverlayApp {
         log::info!("Numeric keypad detected");
         self.config.keyboard_numpad_detected = true;
         self.keyboard_shape_changed();
-        save_learned_setting("the numeric keypad detection", |o| {
+        save_setting("the numeric keypad detection", |o| {
             o.keyboard_numpad_detected = true;
         });
     }
@@ -2077,9 +2161,11 @@ impl OverlayApp {
         if (w, h) != (self.canvas_w, self.canvas_h) {
             self.canvas_w = w;
             self.canvas_h = h;
-            // Placed in a cell of the screen grid: stay centered in it.
-            if (1..=9).contains(&self.config.grid_cell) {
-                if let Ok(mons) = monitors::enumerate() {
+            // Stay centered in the grid cell, or inside the monitor (a window
+            // under the mouse is left there).
+            let held = self.dragging || self.resizing.is_some();
+            if (1..=9).contains(&self.config.grid_cell) || !held {
+                if let Ok(mons) = self.monitors() {
                     self.resolve_placement(&mons);
                 }
             }
@@ -2279,8 +2365,9 @@ impl OverlayApp {
             return false;
         };
         let pad = 4;
-        let abs_hx = self.config.x + hx as i32;
-        let abs_hy = self.config.y + hy as i32;
+        let (x, y) = self.pos();
+        let abs_hx = x + hx as i32;
+        let abs_hy = y + hy as i32;
         cx >= abs_hx - pad
             && cx <= abs_hx + hw as i32 + pad
             && cy >= abs_hy - pad
@@ -2336,7 +2423,7 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.update_cursor_canvas(position.x as f32, position.y as f32);
             }
-            // A right click on the keyboard's top bar opens the tray menu.
+            // A right click on the keyboard opens the tray menu.
             // (The window only receives it while it is not click-through.)
             WindowEvent::MouseInput {
                 state,
@@ -2347,8 +2434,11 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
                 let (cx, cy) = unsafe { window::cursor_pos() };
                 // SAFETY: always safe to call.
                 let left_down = unsafe { window::left_button_down() };
-                let (px, py) = (cx - self.config.x, cy - self.config.y);
-                if self.opens_context_menu(state, left_down, px as f32, py as f32) {
+                let (x, y) = self.pos();
+                let (px, py) = (cx - x, cy - y);
+                let opens = self.opens_context_menu(state, left_down, px as f32, py as f32);
+                log::debug!("right {state:?} at canvas ({px}, {py}): opens menu={opens}");
+                if opens {
                     self.show_context_menu();
                 }
             }
@@ -2466,10 +2556,10 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         // Drive dragging by polling the mouse (reliable regardless of focus).
         // Active when drag is enabled (any mode), and always in edit mode.
         let poll_mouse = self.edit_mode || self.config.drag_enabled;
-        // A click that closed the context menu must not act on the keyboard
-        // too (close it, start a drag): treat the button as already down.
         if tray::take_context_menu_closed() {
-            self.prev_left_down = true;
+            // SAFETY: both queries are always safe.
+            let (down, (cx, cy)) = unsafe { (window::left_button_down(), window::cursor_pos()) };
+            self.after_context_menu(down, cx, cy);
         }
         if poll_mouse {
             self.poll_drag();
@@ -3045,7 +3135,39 @@ mod tests {
     }
 
     #[test]
-    fn right_click_menu_opens_only_on_the_keyboard_top_bar() {
+    fn press_that_closes_the_menu_can_drag_but_not_push_buttons() {
+        let mut app = app();
+        app.config.display_mode = DisplayMode::Keyboard;
+        app.config.drag_enabled = true;
+        let (layout, numpad) = keyboard_view(&app.config);
+        let m = KeyboardMetrics::new(
+            layout,
+            numpad,
+            app.config.keyboard_scale,
+            app.config.keyboard_show_combo,
+        );
+        let (ox, oy) = (app.config.x, app.config.y);
+        let at = |x: f32, y: f32| (ox + x as i32, oy + y as i32);
+        let body = at(
+            m.chassis_x + m.chassis_w * 0.5,
+            m.chassis_y + m.chassis_h * 0.5,
+        );
+        let (x, y, w, h) = m.close_rect();
+        let close = at(x + w * 0.5, y + h * 0.5);
+
+        // Closed by Esc or by choosing an item: the button is up.
+        app.after_context_menu(false, body.0, body.1);
+        assert!(!app.dragging);
+        app.after_context_menu(true, close.0, close.1);
+        assert!(!app.dragging && !app.quit_requested && app.prev_left_down);
+        app.after_context_menu(true, ox - 50, oy - 50);
+        assert!(!app.dragging);
+        app.after_context_menu(true, body.0, body.1);
+        assert!(app.dragging && app.drag_freeze_at.is_some());
+    }
+
+    #[test]
+    fn right_click_menu_opens_anywhere_on_the_visible_keyboard() {
         let mut app = app();
         app.config.display_mode = DisplayMode::Keyboard;
         let (layout, numpad) = keyboard_view(&app.config);
@@ -3076,7 +3198,10 @@ mod tests {
             assert!(opens(&app, p), "{p:?}");
             assert!(!app.opens_context_menu(ElementState::Pressed, false, p.0, p.1));
         }
-        assert!(!opens(&app, keys));
+        // Issue #3: the frame and the keys count too, not just the bar.
+        assert!(opens(&app, keys));
+        assert!(opens(&app, (bar.0, m.chassis_y + 1.0)));
+        assert!(opens(&app, (m.chassis_x + 2.0, m.chassis_y + 2.0)));
         // Above the bar is see-through.
         assert!(!opens(&app, (bar.0, ry - 2.0)));
 
@@ -3318,6 +3443,199 @@ mod tests {
         app.press(KEY_CTRL, None, "Ctrl".into(), t, ctrl());
         app.press(KEY_S, None, "Ctrl+S".into(), t, ctrl());
         assert_eq!(app.keycaps.len(), 2, "default behavior must keep stacking");
+    }
+
+    /// A keyboard without keypad at `(x, y)` on a 3840x2160 monitor, placed
+    /// at that size.
+    fn placed_app(x: i32, y: i32) -> OverlayApp {
+        let mut app = generic_app("generic-us");
+        app.fake_monitors = vec![monitors::Monitor {
+            id: r"\\.\DISPLAY1".into(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            is_primary: true,
+        }];
+        app.config.keyboard_numpad = crate::config::NumpadMode::Hide;
+        (app.canvas_w, app.canvas_h) = canvas_size_for(&app.config);
+        (app.config.x, app.config.y) = (x, y);
+        app.saved_pos = (x, y);
+        app.config.placed_size = [app.canvas_w, app.canvas_h];
+        app
+    }
+
+    fn with_numpad(app: &OverlayApp, shown: bool) -> OverlayConfig {
+        let mut new = app.config.clone();
+        new.keyboard_numpad = if shown {
+            crate::config::NumpadMode::Show
+        } else {
+            crate::config::NumpadMode::Hide
+        };
+        new
+    }
+
+    #[test]
+    fn a_grown_keyboard_is_shifted_into_view_and_returns_when_it_shrinks() {
+        let x = 3840 - canvas_size_for(&placed_app(0, 0).config).0 as i32;
+        let mut app = placed_app(x, 100);
+        app.apply_config(with_numpad(&app, true));
+        let shown = 3840 - app.canvas_w as i32;
+        assert!(shown < x);
+        assert_eq!(app.pos(), (shown, 100));
+        assert_eq!((app.config.x, app.config.y), (x, 100), "own position kept");
+        // Hit-testing follows what is shown.
+        let m = app.canvas_w as i32 / 2;
+        let y = 100 + app.canvas_h as i32 / 2;
+        assert_eq!(
+            app.kb_hit(shown + m, y),
+            app.kb_hit_canvas(m as f32, (y - 100) as f32)
+        );
+        // Reapplying the same settings keeps it there.
+        app.apply_config(app.config.clone());
+        assert_eq!(app.pos(), (shown, 100));
+
+        app.apply_config(with_numpad(&app, false));
+        assert_eq!(app.pos(), (x, 100));
+    }
+
+    #[test]
+    fn a_keyboard_left_partly_off_screen_stays_until_it_grows() {
+        let mut app = placed_app(3500, 2000);
+        let mons = app.monitors().unwrap();
+        app.resolve_placement(&mons);
+        app.apply_config(app.config.clone());
+        assert_eq!(app.pos(), (3500, 2000));
+        app.apply_config(with_numpad(&app, true));
+        assert_eq!(app.pos(), (3840 - app.canvas_w as i32, 2000));
+    }
+
+    #[test]
+    fn a_saved_position_that_no_longer_fits_is_shifted_at_start() {
+        let mut app = placed_app(2900, 100);
+        // Placed without the keypad, started with it.
+        app.config = with_numpad(&app, true);
+        (app.canvas_w, app.canvas_h) = canvas_size_for(&app.config);
+        let mons = app.monitors().unwrap();
+        app.resolve_placement(&mons);
+        assert_eq!(app.pos(), (3840 - app.canvas_w as i32, 100));
+        assert_eq!(app.config.x, 2900);
+    }
+
+    #[test]
+    fn a_click_keeps_the_own_position_and_a_drag_replaces_it() {
+        let mut app = placed_app(2900, 100);
+        app.apply_config(with_numpad(&app, true));
+        let (sx, sy) = app.pos();
+        app.begin_drag(sx + 10, sy + 10);
+        app.drag_to(sx + 10, sy + 10);
+        app.end_drag();
+        assert_eq!((app.config.x, app.pos()), (2900, (sx, sy)));
+
+        app.begin_drag(sx + 10, sy + 10);
+        app.drag_to(sx + 510, sy + 30);
+        app.end_drag();
+        assert_eq!(app.pos(), (sx + 500, sy + 20), "left as dropped");
+        assert_eq!((app.config.x, app.config.y), app.pos());
+        assert_eq!(app.saved_pos, app.pos());
+        assert_eq!(app.config.placed_size, [app.canvas_w, app.canvas_h]);
+    }
+
+    #[test]
+    fn a_drag_counts_by_its_net_movement() {
+        let mut app = placed_app(2900, 100);
+        app.apply_config(with_numpad(&app, true));
+        let (sx, sy) = app.pos();
+        let placed = app.config.placed_size;
+        SAVES.with(|s| s.borrow_mut().clear());
+        app.begin_drag(sx + 10, sy + 10);
+        app.drag_to(sx + 14, sy + 12);
+        app.drag_to(sx + 10, sy + 10);
+        app.end_drag();
+        assert_eq!(
+            (app.config.x, app.config.y, app.pos()),
+            (2900, 100, (sx, sy))
+        );
+        assert_eq!(app.config.placed_size, placed);
+        SAVES.with(|s| assert!(s.borrow().is_empty()));
+
+        // Dropped exactly on the old own position: still a move.
+        app.begin_drag(sx + 10, sy + 10);
+        app.drag_to(2910, 110);
+        app.end_drag();
+        assert_eq!((app.config.x, app.pos()), (2900, (2900, 100)));
+        assert_eq!(app.config.placed_size, [app.canvas_w, app.canvas_h]);
+        SAVES.with(|s| assert_eq!(*s.borrow(), ["the position"]));
+    }
+
+    #[test]
+    fn a_reload_with_an_invalid_position_keeps_it_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("keycast_badpos_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut app = placed_app(640, 480);
+        app.config.keyboard_layout = crate::keyboard::AUTO_ID.into();
+        std::fs::write(
+            &path,
+            "[overlay]\nx = \"640\"\ny = false\ndisplay_mode = \"keyboard\"\n",
+        )
+        .unwrap();
+        SAVES.with(|s| s.borrow_mut().clear());
+        app.reload_config(&path);
+        assert_eq!(
+            (app.config.x, app.config.y, app.pos()),
+            (640, 480, (640, 480))
+        );
+        SAVES.with(|s| assert!(s.borrow().is_empty(), "{:?}", s.borrow()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_corner_resize_never_shifts_the_keyboard() {
+        let mut app = placed_app(2600, 100);
+        app.resizing = Some((1.0, 100));
+        app.set_keyboard_scale(2.0);
+        assert_eq!(app.pos(), (2600, 100));
+        app.resizing = None;
+        app.finish_resize();
+        app.apply_config(app.config.clone());
+        assert_eq!(app.pos(), (2600, 100));
+    }
+
+    #[test]
+    fn reload_keeps_settings_while_broken_and_takes_a_new_position_as_own() {
+        let dir = std::env::temp_dir().join(format!("keycast_reload_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut app = placed_app(100, 100);
+        app.config.font_size = 40;
+
+        std::fs::write(&path, "[overlay]\nfont_size = = 1\n").unwrap();
+        app.reload_config(&path);
+        assert_eq!((app.config.font_size, app.config.x), (40, 100));
+
+        let mut cfg = crate::config::Config {
+            overlay: app.config.clone(),
+            ..Default::default()
+        };
+        cfg.overlay.x = 3500;
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        app.reload_config(&path);
+        // Typed partly off-screen on purpose: left there.
+        assert_eq!(app.pos(), (3500, 100));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn grid_cells_are_not_shifted() {
+        let mut app = placed_app(0, 0);
+        app.config.grid_cell = 9;
+        app.apply_config(with_numpad(&app, true));
+        assert_eq!(
+            app.pos(),
+            (3840 - app.canvas_w as i32, 2160 - app.canvas_h as i32)
+        );
+        assert_eq!(app.shifted, None);
     }
 
     fn one_monitor() -> Vec<monitors::Monitor> {

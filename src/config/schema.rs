@@ -201,6 +201,11 @@ pub struct OverlayConfig {
     pub x: i32,
     pub y: i32,
 
+    /// Window size `[width, height]` when `x`/`y` were last chosen (written by
+    /// KeyCast; `[0, 0]` = unknown). A window that has since grown is shown
+    /// shifted to fit its monitor, without changing `x`/`y`.
+    pub placed_size: [u32; 2],
+
     /// Anchor alignment within the overlay window.
     /// Affects how content grows as labels are added (e.g. BottomLeft = grows up).
     pub anchor: Anchor,
@@ -342,6 +347,7 @@ impl Default for OverlayConfig {
             monitor_id: String::new(), // empty = use primary
             x: 100,
             y: 100,
+            placed_size: [0, 0],
             anchor: Anchor::BottomLeft,
             style: "keycap".into(),
             duration_ms: 1500,
