@@ -2614,21 +2614,23 @@ mod tests {
         let lshift = crate::keyboard::vk(VK_LSHIFT);
         let key_t = crate::keyboard::vk(b'T' as u16);
 
-        // Firmware keys (fn and F1..F5) never illuminate on the keyboard.
-        for fw in [
-            (0xFF, 0),
-            crate::keyboard::vk(VK_F1),
-            crate::keyboard::vk(VK_F2),
-            crate::keyboard::vk(VK_F3),
-            crate::keyboard::vk(VK_F4),
-            crate::keyboard::vk(VK_F5),
-        ] {
-            app.press(fw, String::new(), t, no_mods());
-        }
+        // fn never reaches the computer: the unassigned VK 0xFF placeholder
+        // matches no key on the drawing.
+        app.press((0xFF, 0), String::new(), t, no_mods());
         assert!(
             app.kb_keys.is_empty(),
-            "fn and F1..F5 must never illuminate"
+            "the VK 0xFF placeholder must not illuminate"
         );
+
+        // With fn lock on (F-Keys) F1..F5 send real F-keys, which light their
+        // own keys. The fn lock is unknown here (no HID++ thread in tests), so
+        // fn is not deduced from them: only the five F-keys are lit.
+        for f in [VK_F1, VK_F2, VK_F3, VK_F4, VK_F5] {
+            app.press(crate::keyboard::vk(f), String::new(), t, no_mods());
+        }
+        assert_eq!(app.kb_keys.len(), 5, "F1..F5 light their own keys only");
+        app.clear_active_keys();
+        assert!(app.kb_keys.is_empty());
 
         // Unmatched KeyUp (e.g. a press discarded by the privacy filter) is a no-op.
         assert!(!app.release(KEY_A, t));
