@@ -12,6 +12,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -32,6 +33,7 @@ use super::renderer::{
     composite_mask, fill_round_rect, fill_round_rect_vgrad, rgba_with_opacity, round_rect_path,
     stroke_round_rect, Glyph,
 };
+use super::rgb::GlowMask;
 use super::svg_icon::{self, SvgIcon, SvgPaint, SvgShape};
 
 /// Active illumination state for one key in [`KeyboardLayout::keys`].
@@ -41,6 +43,91 @@ pub struct LitKey {
     pub index: usize,
     /// Highlight strength in `0.0..=1.0` (`1.0` while held, fading to `0.0` on release).
     pub intensity: f32,
+    /// How the key was typed, fixed when it went down.
+    pub typed: Typed,
+}
+
+/// What a key press produced: it selects which part of the legend lights
+/// ([`KeyHighlight::Legend`]) and the letter case on generic keyboards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Typed {
+    pub shift: bool,
+    /// The real AltGr, not just any Ctrl+Alt.
+    pub altgr: bool,
+    /// Caps Lock was on.
+    pub caps: bool,
+    /// The top-row key sent the key its small label names (F1-F12, Insert,
+    /// Delete), not its special or media function.
+    pub plain: bool,
+}
+
+impl Typed {
+    /// Whether a letter typed this way comes out uppercase.
+    pub fn upper(self) -> bool {
+        self.shift ^ self.caps
+    }
+}
+
+/// Parts of a key's legend, as bits of the set to draw. Everything that is not
+/// one of the others (letter, lower symbol, word, icon, the Windows half of a
+/// split legend).
+const MAIN: u8 = 1;
+/// The upper (Shift) symbol of a two-symbol key.
+const UPPER: u8 = 2;
+/// The AltGr symbol.
+const ALTGR: u8 = 4;
+/// The small label of an MX top-row key (`F1`, `ins`, `del`).
+const SUB: u8 = 8;
+/// The Mac half of a split legend and its divider line.
+const OTHER: u8 = 16;
+const ALL_PARTS: u8 = MAIN | UPPER | ALTGR | SUB | OTHER;
+
+/// The text of an MX top-row face that names the plain key it sends. `del`
+/// prints it as its main text, next to the icon of its special function.
+fn sub_label(key: &KeyDef) -> Option<&'static str> {
+    key.secondary
+        .or((key.primary == "del").then_some(key.primary))
+}
+
+/// The one part of `key`'s legend that typing it as `typed` produced.
+fn produced_part(family: LayoutFamily, key: &KeyDef, typed: Typed) -> u8 {
+    if typed.altgr && key.alt_gr.is_some() {
+        return ALTGR;
+    }
+    match key.style {
+        KeyStyle::FnRow { .. }
+            if family == LayoutFamily::MxKeysMini && typed.plain && sub_label(key).is_some() =>
+        {
+            SUB
+        }
+        KeyStyle::DualSymbol { .. } if !typed.altgr => match key.secondary {
+            // A letter drawn as two symbols (`ç`/`Ç`) follows Caps Lock too.
+            Some(upper) if is_letter(key.primary) && key.primary.to_uppercase() == upper => {
+                if typed.upper() {
+                    UPPER
+                } else {
+                    MAIN
+                }
+            }
+            Some(_) if typed.shift => UPPER,
+            _ => MAIN,
+        },
+        _ => MAIN,
+    }
+}
+
+fn is_letter(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(char::is_alphabetic)
+}
+
+/// The text of a letter key: generic keyboards show the case typing would
+/// produce, the MX Keys Mini its printed capitals.
+fn letter_legend(family: LayoutFamily, key: &KeyDef, upper: bool) -> Cow<'static, str> {
+    if family == LayoutFamily::Generic && !upper && is_letter(key.primary) {
+        Cow::Owned(key.primary.to_lowercase())
+    } else {
+        Cow::Borrowed(key.primary)
+    }
 }
 
 /// Which lock lights are on (drawn on the keys with a `led_dot`).
@@ -85,7 +172,7 @@ const SPLIT_RIGHT_PX: f32 = 8.0;
 const BATTERY_UNIT: f32 = 0.8;
 
 /// Corner radius of the chassis, in px at scale 1.0.
-const CHASSIS_RADIUS: f32 = 18.0;
+pub(super) const CHASSIS_RADIUS: f32 = 18.0;
 
 /// Width of each legends-selector option on the top bar, in px at scale 1.0.
 const SELECTOR_OPT_W: f32 = 36.0;
@@ -283,7 +370,7 @@ impl KeyboardMetrics {
     }
 
     /// Visual `(x, y, w, h)` rectangle of `key` in canvas pixels.
-    fn key_rect(&self, key: &KeyDef) -> (f32, f32, f32, f32) {
+    pub(super) fn key_rect(&self, key: &KeyDef) -> (f32, f32, f32, f32) {
         let half = self.key_gap * 0.5;
         let x = self.matrix_x + key.x * self.unit_px + half;
         let y = self.matrix_y + key.y * self.unit_px + half;
@@ -335,7 +422,7 @@ impl KeyboardMetrics {
         }
     }
 
-    fn key_radius(&self, key: &KeyDef) -> f32 {
+    pub(super) fn key_radius(&self, key: &KeyDef) -> f32 {
         match key.style {
             KeyStyle::Arrow { .. } => 5.0 * self.scale,
             KeyStyle::FnRow { .. } => 6.0 * self.scale,
@@ -365,7 +452,12 @@ pub(super) struct KeyboardCacheKey {
 pub(super) struct KeyboardCache {
     pub key: KeyboardCacheKey,
     pub base: Pixmap,
+    /// `base` with uppercase letters (generic keyboards); built on the first
+    /// Shift or Caps Lock.
+    pub upper_base: Option<Pixmap>,
     pub metrics: KeyboardMetrics,
+    /// Where the RGB lighting shows; built on first use, `None` without it.
+    pub glow: Option<GlowMask>,
 }
 
 /// Multi-size glyph cache keyed by `(tenths_of_px, char)` for keyboard legends
@@ -540,7 +632,10 @@ pub(super) fn cache_layout_glyphs(
                 }
             }
             KeyStyle::Alpha { .. } => {
-                glyphs.ensure_text(font, 15.0 * s, key.primary);
+                for upper in [false, true] {
+                    let letter = letter_legend(metrics.family, key, upper);
+                    glyphs.ensure_text(font, 15.0 * s, &letter);
+                }
             }
             KeyStyle::DualSymbol { .. } => {
                 glyphs.ensure_text(font, 12.0 * s, key.primary);
@@ -720,6 +815,7 @@ pub(super) fn build_base_pixmap(
     channel: Option<u8>,
     fn_lock: bool,
     show_battery_percent: bool,
+    upper: bool,
 ) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(canvas_w, canvas_h)?;
     pixmap.fill(Color::TRANSPARENT);
@@ -866,6 +962,8 @@ pub(super) fn build_base_pixmap(
             s,
             resting_legend_color(key, theme, legends),
             1.0,
+            upper,
+            ALL_PARTS,
         );
         paint_key_indicator(
             &mut pixmap,
@@ -888,6 +986,7 @@ pub(super) fn paint_lit_key(
     legends: KeyLegends,
     highlight: KeyHighlight,
     indicators: KeyIndicators,
+    typed: Typed,
     intensity: f32,
 ) {
     let intensity = intensity.clamp(0.0, 1.0);
@@ -895,11 +994,11 @@ pub(super) fn paint_lit_key(
         return;
     }
     match highlight {
-        KeyHighlight::Fill => {
-            paint_fill_key(pixmap, glyphs, metrics, key, theme, legends, intensity)
-        }
+        KeyHighlight::Fill => paint_fill_key(
+            pixmap, glyphs, metrics, key, theme, legends, typed, intensity,
+        ),
         KeyHighlight::Legend => paint_legend_key(
-            pixmap, glyphs, metrics, key, theme, legends, indicators, intensity,
+            pixmap, glyphs, metrics, key, theme, legends, indicators, typed, intensity,
         ),
     }
 }
@@ -912,6 +1011,7 @@ fn paint_fill_key(
     key: &KeyDef,
     theme: &ThemeConfig,
     legends: KeyLegends,
+    typed: Typed,
     intensity: f32,
 ) {
     let s = metrics.scale;
@@ -969,6 +1069,8 @@ fn paint_fill_key(
         s,
         legend_rgba,
         intensity,
+        typed.upper(),
+        ALL_PARTS,
     );
 }
 
@@ -976,8 +1078,8 @@ fn paint_fill_key(
 const GREEN_CORE: (u8, u8, u8) = (110, 255, 150);
 const GREEN_HALO: (u8, u8, u8) = (60, 230, 110);
 
-/// [`KeyHighlight::Legend`]: paint the key fully
-/// lit over the resting image, then cross-fade the two by `intensity`, so the
+/// [`KeyHighlight::Legend`]: paint the key with the produced part of its
+/// legend fully lit over the resting image, then cross-fade the two by `intensity`, so the
 /// release fade goes straight from green back to the resting legend. Only the
 /// pixels around the key are touched.
 fn paint_legend_key(
@@ -988,6 +1090,7 @@ fn paint_legend_key(
     theme: &ThemeConfig,
     legends: KeyLegends,
     indicators: KeyIndicators,
+    typed: Typed,
     intensity: f32,
 ) {
     let s = metrics.scale;
@@ -1021,41 +1124,49 @@ fn paint_legend_key(
         }
     }
 
-    // 1. The keycap without its legend.
+    // 1. The keycap with only the parts of its legend that stay at rest: none
+    // of the lit one underneath, so it gets no white fringe.
+    let part = produced_part(metrics.family, key, typed);
+    let resting = resting_legend_color(key, theme, legends);
     paint_resting_cap(pixmap, metrics, key, theme, false);
     // Parts of a top-row face that are not its legend stay as they are: the
     // LED's dark dot and the fn lock padlock (green only means "locked").
     let face = top_row_face(metrics.family, key);
     if let Some(face) = face {
-        face.draw_shapes_where(
-            pixmap,
-            metrics.legend_rect(key),
-            resting_legend_color(key, theme, legends),
-            1.0,
-            |shape| !is_legend_shape(shape),
-        );
+        face.draw_shapes_where(pixmap, metrics.legend_rect(key), resting, 1.0, |shape| {
+            !is_legend_shape(shape)
+        });
     }
 
-    // 2. The legend alone, on a layer: only its coverage is used, so whatever
-    // colors it is drawn with, it ends up green.
+    // 2. The lit part alone, on a layer: only its coverage is used, so
+    // whatever colors it is drawn with, it ends up green.
     let (lx, ly, lw, lh) = metrics.legend_rect(key);
     let local = (lx - left, ly - top, lw, lh);
     let ink = [255, 255, 255, 255];
-    if let Some(face) = face {
-        face.draw_shapes_where(&mut layer, local, ink, 1.0, is_legend_shape);
-        paint_face_texts(&mut layer, glyphs, face, local, ink, 1.0);
-    } else {
-        paint_key_legend(
-            &mut layer,
-            glyphs,
-            metrics.family,
-            key,
-            legends,
-            local,
-            s,
-            ink,
-            1.0,
-        );
+    for (target, rect, rgba, parts) in [
+        (&mut *pixmap, metrics.legend_rect(key), resting, !part),
+        (&mut layer, local, ink, part),
+    ] {
+        if let Some(face) = face {
+            if parts & MAIN != 0 {
+                face.draw_shapes_where(target, rect, rgba, 1.0, is_legend_shape);
+            }
+            paint_face_texts(target, glyphs, face, key, rect, rgba, 1.0, parts);
+        } else {
+            paint_key_legend(
+                target,
+                glyphs,
+                metrics.family,
+                key,
+                legends,
+                rect,
+                s,
+                rgba,
+                1.0,
+                typed.upper(),
+                parts,
+            );
+        }
     }
     // A blank key (the space bar) shows a short bar so the press is visible.
     if layer.pixels().iter().all(|p| p.alpha() == 0) {
@@ -1078,6 +1189,13 @@ fn paint_legend_key(
         .iter()
         .map(|p| (f32::from(p.alpha()) * 1.4).min(255.0) as u8)
         .collect();
+
+    // A lone tiny mark (`` ` ``, `'`, `.`) is thickened to be seen.
+    let mask = if (mask.iter().filter(|&&v| v > 128).count() as f32) < 12.0 * s * s {
+        thicken(&mask, layer_w)
+    } else {
+        mask
+    };
 
     // 3. Soft glow, then the content itself. Only the box around the content
     // is blurred, which is much smaller than a wide key.
@@ -1114,6 +1232,22 @@ fn paint_legend_key(
 /// color), not an indicator or a fixed-color detail.
 fn is_legend_shape(shape: &SvgShape) -> bool {
     !shape.indicator && (shape.fill == SvgPaint::Current || shape.stroke == SvgPaint::Current)
+}
+
+/// A `w`-wide coverage mask grown by one pixel at partial strength.
+fn thicken(mask: &[u8], w: usize) -> Vec<u8> {
+    let h = mask.len() / w;
+    (0..mask.len())
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let columns = x.saturating_sub(1)..(x + 2).min(w);
+            let around = (y.saturating_sub(1)..(y + 2).min(h))
+                .flat_map(|row| mask[row * w + columns.start..row * w + columns.end].iter())
+                .max();
+            let around = u16::from(around.copied().unwrap_or(0)) * 3 / 5;
+            mask[i].max(around as u8)
+        })
+        .collect()
 }
 
 /// The part of a `w`-wide coverage mask that is not empty, grown by `pad`
@@ -1331,6 +1465,8 @@ fn paint_key_legend(
     s: f32,
     rgba: [u8; 4],
     opacity: f32,
+    upper: bool,
+    parts: u8,
 ) {
     let (x, y, w, h) = rect;
     let cx = x + w * 0.5;
@@ -1339,13 +1475,15 @@ fn paint_key_legend(
 
     // Top row: the faces traced from the keyboard photo.
     if let Some(face) = top_row_face(family, key) {
-        face.draw_shapes(pixmap, rect, rgba, opacity);
-        paint_face_texts(pixmap, glyphs, face, rect, rgba, opacity);
+        if parts & MAIN != 0 {
+            face.draw_shapes(pixmap, rect, rgba, opacity);
+        }
+        paint_face_texts(pixmap, glyphs, face, key, rect, rgba, opacity, parts);
         return;
     }
 
     // AltGr character at the bottom right (Latin American / Spanish keys).
-    if let Some(ag) = key.alt_gr {
+    if let Some(ag) = key.alt_gr.filter(|_| parts & ALTGR != 0) {
         let k = ScaledGlyphCache::quantize_size(ALTGR_PX * s);
         let ag_rgba = [rgba[0], rgba[1], rgba[2], (rgba[3] as f32 * 0.8) as u8];
         glyphs.draw_aligned(
@@ -1368,6 +1506,13 @@ fn paint_key_legend(
 
     // Legends that depend on the selected Win / Mac / Real option.
     let face = legend_face(family, key, legends);
+    // Single-legend faces are all main; only a split one has another part.
+    if parts & MAIN == 0
+        && !matches!(key.style, KeyStyle::DualSymbol { .. })
+        && !matches!(face, Some(LegendFace::Split { .. }))
+    {
+        return;
+    }
     match face {
         Some(LegendFace::WinLogo) => {
             draw_win_logo(pixmap, cx, cy, 11.0 * s, icon_color);
@@ -1389,41 +1534,45 @@ fn paint_key_legend(
             return;
         }
         Some(LegendFace::Split { sym, left, right }) => {
-            let split_x = x + w * 0.54;
-            let line = rgba_with_opacity([rgba[0], rgba[1], rgba[2], rgba[3] / 2], opacity);
-            draw_line(
-                pixmap,
-                split_x,
-                y + h * 0.24,
-                split_x,
-                y + h * 0.76,
-                (0.9 * s).max(0.8),
-                line,
-            );
-            let lcx = x + w * 0.28;
-            draw_mod_symbol(pixmap, sym, lcx, y + h * 0.34, 7.0 * s, s, icon_color);
-            let kl = ScaledGlyphCache::quantize_size(SPLIT_LEFT_PX * s);
-            glyphs.draw_aligned(
-                pixmap,
-                kl,
-                left,
-                lcx,
-                y + h * 0.66,
-                TextAlign::Center,
-                rgba,
-                opacity,
-            );
-            let kr = ScaledGlyphCache::quantize_size(SPLIT_RIGHT_PX * s);
-            glyphs.draw_aligned(
-                pixmap,
-                kr,
-                right,
-                x + w * 0.77,
-                y + h * 0.66,
-                TextAlign::Center,
-                rgba,
-                opacity,
-            );
+            if parts & OTHER != 0 {
+                let split_x = x + w * 0.54;
+                let line = rgba_with_opacity([rgba[0], rgba[1], rgba[2], rgba[3] / 2], opacity);
+                draw_line(
+                    pixmap,
+                    split_x,
+                    y + h * 0.24,
+                    split_x,
+                    y + h * 0.76,
+                    (0.9 * s).max(0.8),
+                    line,
+                );
+                let lcx = x + w * 0.28;
+                draw_mod_symbol(pixmap, sym, lcx, y + h * 0.34, 7.0 * s, s, icon_color);
+                let kl = ScaledGlyphCache::quantize_size(SPLIT_LEFT_PX * s);
+                glyphs.draw_aligned(
+                    pixmap,
+                    kl,
+                    left,
+                    lcx,
+                    y + h * 0.66,
+                    TextAlign::Center,
+                    rgba,
+                    opacity,
+                );
+            }
+            if parts & MAIN != 0 {
+                let kr = ScaledGlyphCache::quantize_size(SPLIT_RIGHT_PX * s);
+                glyphs.draw_aligned(
+                    pixmap,
+                    kr,
+                    right,
+                    x + w * 0.77,
+                    y + h * 0.66,
+                    TextAlign::Center,
+                    rgba,
+                    opacity,
+                );
+            }
             return;
         }
         Some(LegendFace::Word(_)) | None => {}
@@ -1481,10 +1630,11 @@ fn paint_key_legend(
         }
         KeyStyle::Alpha { .. } => {
             let k = ScaledGlyphCache::quantize_size(15.0 * s);
+            // Placed by the line's metrics, so every letter shares a baseline.
             glyphs.draw_aligned(
                 pixmap,
                 k,
-                key.primary,
+                &letter_legend(family, key, upper),
                 cx,
                 cy,
                 TextAlign::Center,
@@ -1494,30 +1644,34 @@ fn paint_key_legend(
         }
         KeyStyle::DualSymbol { .. } => {
             if let Some(sec) = key.secondary {
-                let sec_rgba = [rgba[0], rgba[1], rgba[2], (rgba[3] as f32 * 0.86) as u8];
-                let k_top = ScaledGlyphCache::quantize_size(11.5 * s);
-                glyphs.draw_aligned(
-                    pixmap,
-                    k_top,
-                    sec,
-                    sym_cx,
-                    y + h * 0.31,
-                    TextAlign::Center,
-                    sec_rgba,
-                    opacity,
-                );
-                let k_bot = ScaledGlyphCache::quantize_size(12.0 * s);
-                glyphs.draw_aligned(
-                    pixmap,
-                    k_bot,
-                    key.primary,
-                    sym_cx,
-                    y + h * 0.69,
-                    TextAlign::Center,
-                    rgba,
-                    opacity,
-                );
-            } else {
+                if parts & UPPER != 0 {
+                    let sec_rgba = [rgba[0], rgba[1], rgba[2], (rgba[3] as f32 * 0.86) as u8];
+                    let k_top = ScaledGlyphCache::quantize_size(11.5 * s);
+                    glyphs.draw_aligned(
+                        pixmap,
+                        k_top,
+                        sec,
+                        sym_cx,
+                        y + h * 0.31,
+                        TextAlign::Center,
+                        sec_rgba,
+                        opacity,
+                    );
+                }
+                if parts & MAIN != 0 {
+                    let k_bot = ScaledGlyphCache::quantize_size(12.0 * s);
+                    glyphs.draw_aligned(
+                        pixmap,
+                        k_bot,
+                        key.primary,
+                        sym_cx,
+                        y + h * 0.69,
+                        TextAlign::Center,
+                        rgba,
+                        opacity,
+                    );
+                }
+            } else if parts & MAIN != 0 {
                 let k = ScaledGlyphCache::quantize_size(12.0 * s);
                 glyphs.draw_aligned(
                     pixmap,
@@ -1577,16 +1731,26 @@ fn paint_key_legend(
     }
 }
 
-/// The `<text>` legends of a top-row face.
+/// The `<text>` legends of a top-row face that belong to `parts`.
 fn paint_face_texts(
     pixmap: &mut Pixmap,
     glyphs: &ScaledGlyphCache,
     face: &SvgIcon,
+    key: &KeyDef,
     rect: (f32, f32, f32, f32),
     rgba: [u8; 4],
     opacity: f32,
+    parts: u8,
 ) {
     for (t, tx, ty, px) in face.texts_in(rect) {
+        let part = if sub_label(key) == Some(t.text.trim()) {
+            SUB
+        } else {
+            MAIN
+        };
+        if parts & part == 0 {
+            continue;
+        }
         if let Some(color) = svg_icon::text_rgba(t, rgba) {
             let k = ScaledGlyphCache::quantize_size(px);
             glyphs.draw_at_baseline(pixmap, k, &t.text, tx, ty, t.anchor, color, opacity);
@@ -2745,4 +2909,134 @@ fn top_row_face(family: LayoutFamily, key: &KeyDef) -> Option<&'static SvgIcon> 
         return None;
     }
     top_row_faces().get(key.x.round() as usize)?.as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key of `layout` whose main legend is `primary` (the first one).
+    fn key_of(layout: &KeyboardLayout, primary: &str) -> usize {
+        layout
+            .keys
+            .iter()
+            .position(|k| k.primary == primary)
+            .unwrap_or_else(|| panic!("{} has no {primary}", layout.id))
+    }
+
+    #[test]
+    fn only_the_produced_part_of_a_legend_lights() {
+        use crate::keyboard::{generic, mx_keys_mini};
+        let base = Typed::default();
+        let shift = Typed {
+            shift: true,
+            ..base
+        };
+        let altgr = Typed {
+            altgr: true,
+            ..base
+        };
+        let shift_altgr = Typed {
+            shift: true,
+            ..altgr
+        };
+        let caps = Typed { caps: true, ..base };
+        let caps_shift = Typed {
+            shift: true,
+            ..caps
+        };
+        let plain = Typed {
+            plain: true,
+            ..base
+        };
+        let mx = mx_keys_mini();
+        let (es, es_la, us) = (&generic::ES, &generic::ES_LA, &generic::US);
+        for (layout, primary, typed, part) in [
+            // Two symbols: Shift picks the upper one, Caps Lock does not.
+            (us, "2", base, MAIN),
+            (us, "2", shift, UPPER),
+            (us, "2", caps, MAIN),
+            (us, "2", altgr, MAIN),
+            (mx, "2", shift, UPPER),
+            (mx, "`", caps, MAIN),
+            // Three levels.
+            (es, "2", altgr, ALTGR),
+            (es, "2", shift_altgr, ALTGR),
+            (es, "2", shift, UPPER),
+            (es_la, "'", altgr, ALTGR),
+            (es, "5", altgr, MAIN),
+            (es, "5", shift_altgr, MAIN),
+            // Letters with an AltGr symbol.
+            (es, "E", base, MAIN),
+            (es, "E", shift, MAIN),
+            (es, "E", altgr, ALTGR),
+            (es_la, "Q", altgr, ALTGR),
+            (es, "W", altgr, MAIN),
+            // A letter drawn as two symbols follows Shift XOR Caps Lock.
+            (es, "ç", base, MAIN),
+            (es, "ç", shift, UPPER),
+            (es, "ç", caps, UPPER),
+            (es, "ç", caps_shift, MAIN),
+            (es, "ç", altgr, ALTGR),
+            // MX top row: the small label or the icon, by what was sent.
+            (mx, "1", base, MAIN),
+            (mx, "play", plain, SUB),
+            (mx, "play", base, MAIN),
+            (mx, "vol+", plain, SUB),
+            (mx, "del", plain, SUB),
+            (mx, "del", base, MAIN),
+            (mx, "esc", plain, MAIN),
+            // Keys with one legend.
+            (es, "Intro", shift, MAIN),
+            (mx, "start", shift, MAIN),
+        ] {
+            // The MX top row repeats 1-3 (Easy-Switch): those mean the number row.
+            let key = layout
+                .keys
+                .iter()
+                .find(|k| {
+                    k.primary == primary
+                        && !(k.secondary == Some("F1") && primary == "1"
+                            || k.secondary == Some("F2") && primary == "2")
+                })
+                .unwrap_or_else(|| panic!("{} has no {primary}", layout.id));
+            assert_eq!(
+                produced_part(layout.family, key, typed),
+                part,
+                "{} {primary} {typed:?}",
+                layout.id
+            );
+        }
+        // The Easy-Switch F1 key.
+        let f1 = &mx.keys[1];
+        assert_eq!(sub_label(f1), Some("F1"));
+        assert_eq!(produced_part(mx.family, f1, plain), SUB);
+        assert_eq!(produced_part(mx.family, f1, base), MAIN);
+        // Every face with a small label prints it as a text of its own.
+        for key in mx.keys {
+            if let (Some(label), Some(face)) = (sub_label(key), top_row_face(mx.family, key)) {
+                assert!(face.texts.iter().any(|t| t.text.trim() == label), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn letters_take_the_typed_case_only_on_generic_keyboards() {
+        use crate::keyboard::{generic, mx_keys_mini};
+        for layout in [&generic::US, &generic::ES_LA, &generic::ES] {
+            for (primary, lower) in [("A", "a"), ("Q", "q"), ("Ñ", "ñ")] {
+                let Some(key) = layout.keys.iter().find(|k| k.primary == primary) else {
+                    assert_eq!(layout.id, "generic-us");
+                    continue;
+                };
+                assert_eq!(letter_legend(layout.family, key, false), lower);
+                assert_eq!(letter_legend(layout.family, key, true), primary);
+            }
+            let seven = &layout.keys[key_of(layout, "7")];
+            assert_eq!(letter_legend(layout.family, seven, false), "7");
+        }
+        let mx = mx_keys_mini();
+        let a = &mx.keys[key_of(mx, "A")];
+        assert_eq!(letter_legend(mx.family, a, false), "A");
+    }
 }

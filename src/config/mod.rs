@@ -237,6 +237,43 @@ mode = "hotkeys"
     }
 
     #[test]
+    fn keyboard_rgb_defaults_to_off_round_trips_and_sanitizes() {
+        let old: Config = toml::from_str("[overlay]\nkeyboard_legends = \"mac\"\n").unwrap();
+        assert_eq!(old.overlay.keyboard_rgb, RgbEffect::Off);
+        assert_eq!(old.overlay.keyboard_rgb_color, [176, 72, 255]);
+        assert_eq!(old.overlay.keyboard_rgb_speed, 1.0);
+        assert_eq!(old.overlay.keyboard_rgb_brightness, DEFAULT_RGB_BRIGHTNESS);
+        for (value, text) in
+            RgbEffect::ALL
+                .into_iter()
+                .zip(["off", "static", "breathing", "wave", "reactive"])
+        {
+            let mut cfg = Config::default();
+            cfg.overlay.keyboard_rgb = value;
+            cfg.overlay.keyboard_rgb_color = [1, 2, 3];
+            cfg.overlay.keyboard_rgb_speed = 2.35;
+            cfg.overlay.keyboard_rgb_brightness = 0.45;
+            let serialized = toml::to_string(&cfg).unwrap();
+            assert!(serialized.contains(&format!("keyboard_rgb = \"{text}\"")));
+            assert!(serialized.contains("keyboard_rgb_speed = 2.35\n"));
+            assert!(serialized.contains("keyboard_rgb_brightness = 0.45\n"));
+            let parsed: Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(parsed.overlay.keyboard_rgb, value);
+            assert_eq!(parsed.overlay.keyboard_rgb_color, [1, 2, 3]);
+            assert!((parsed.overlay.keyboard_rgb_speed - 2.35).abs() < 1e-6);
+        }
+        assert_eq!(sanitize_keyboard_rgb_speed(0.0), 0.25);
+        assert_eq!(sanitize_keyboard_rgb_speed(99.0), 4.0);
+        assert_eq!(sanitize_keyboard_rgb_speed(f32::NAN), 1.0);
+        assert_eq!(sanitize_keyboard_rgb_brightness(-1.0), 0.0);
+        assert_eq!(sanitize_keyboard_rgb_brightness(7.0), 1.0);
+        assert_eq!(
+            sanitize_keyboard_rgb_brightness(f32::INFINITY),
+            DEFAULT_RGB_BRIGHTNESS
+        );
+    }
+
+    #[test]
     fn keyboard_highlight_defaults_to_fill_and_round_trips() {
         let old: Config = toml::from_str("[overlay]\nkeyboard_legends = \"mac\"\n").unwrap();
         assert_eq!(old.overlay.keyboard_highlight, KeyHighlight::Fill);

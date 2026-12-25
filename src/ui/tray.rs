@@ -5,6 +5,7 @@
 //!   - "Teclas sueltas" / "Teclado" (one checked): what the overlay shows.
 //!   - "Al pulsar una tecla" (submenu, one checked): how the keyboard shows a
 //!     pressed key.
+//!   - "Luces RGB" (submenu, one checked): the lighting around the keys.
 //!   - "Editar posición" and "Ajustes…".
 //!   - "Salir": quits the app cleanly.
 //!
@@ -31,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, PostMessageW, SetForegroundWindow, WM_APP,
 };
 
-use crate::config::{DisplayMode, KeyHighlight};
+use crate::config::{DisplayMode, KeyHighlight, RgbEffect};
 use crate::ui::icon;
 
 /// Side length of the generated tray icon, in pixels.
@@ -52,7 +53,9 @@ pub struct Tray {
     keys_mode_item: CheckMenuItem,
     keyboard_mode_item: CheckMenuItem,
     /// One item per [`KeyHighlight`] style, in [`KeyHighlight::ALL`] order.
-    highlight_items: Vec<(KeyHighlight, CheckMenuItem)>,
+    highlight_items: CheckGroup<KeyHighlight>,
+    /// One item per [`RgbEffect`], in [`RgbEffect::ALL`] order.
+    rgb_items: CheckGroup<RgbEffect>,
     /// Cached ids so a `MenuEvent` can be matched back to the item clicked.
     pub show_keys_id: MenuId,
     pub keys_mode_id: MenuId,
@@ -65,27 +68,24 @@ pub struct Tray {
 impl Tray {
     /// Build the tray icon and context menu. `show_keys` sets the initial state
     /// of the "Mostrar teclas" checkbox (checked = keystrokes visible), `mode`
-    /// which display mode is checked, `highlight` which pressed-key style.
-    pub fn build(show_keys: bool, mode: DisplayMode, highlight: KeyHighlight) -> Result<Self> {
+    /// which display mode is checked, `highlight` which pressed-key style and
+    /// `rgb` which lighting effect.
+    pub fn build(
+        show_keys: bool,
+        mode: DisplayMode,
+        highlight: KeyHighlight,
+        rgb: RgbEffect,
+    ) -> Result<Self> {
         let menu = Menu::new();
         let show_keys_item = CheckMenuItem::new("Mostrar teclas", true, show_keys, None);
         let keys_mode_item =
             CheckMenuItem::new("Teclas sueltas", true, mode == DisplayMode::Keys, None);
         let keyboard_mode_item =
             CheckMenuItem::new("Teclado", true, mode == DisplayMode::Keyboard, None);
-        let highlight_menu = Submenu::new("Al pulsar una tecla", true);
-        let highlight_items: Vec<_> = KeyHighlight::ALL
-            .into_iter()
-            .map(|style| {
-                let item = CheckMenuItem::new(style.label(), true, style == highlight, None);
-                (style, item)
-            })
-            .collect();
-        for (_, item) in &highlight_items {
-            highlight_menu
-                .append(item)
-                .context("append pressed-key style menu item")?;
-        }
+        let highlight_items = CheckGroup::new(&KeyHighlight::ALL, highlight, KeyHighlight::label);
+        let highlight_menu = highlight_items.submenu("Al pulsar una tecla")?;
+        let rgb_items = CheckGroup::new(&RgbEffect::ALL, rgb, RgbEffect::label);
+        let rgb_menu = rgb_items.submenu("Luces RGB")?;
         let edit_position_item = MenuItem::new("Editar posición", true, None);
         let settings_item = MenuItem::new("Ajustes…", true, None);
         let quit_item = MenuItem::new("Salir", true, None);
@@ -99,6 +99,8 @@ impl Tray {
             .context("append 'Teclado' menu item")?;
         menu.append(&highlight_menu)
             .context("append 'Al pulsar una tecla' submenu")?;
+        menu.append(&rgb_menu)
+            .context("append 'Luces RGB' submenu")?;
         menu.append(&PredefinedMenuItem::separator())
             .context("append menu separator")?;
         menu.append(&edit_position_item)
@@ -130,6 +132,7 @@ impl Tray {
             keys_mode_item,
             keyboard_mode_item,
             highlight_items,
+            rgb_items,
             _icon: tray,
             menu,
         })
@@ -163,16 +166,59 @@ impl Tray {
 
     /// The pressed-key style whose menu item is `id`.
     pub fn highlight_for(&self, id: &MenuId) -> Option<KeyHighlight> {
-        self.highlight_items
-            .iter()
-            .find(|(_, item)| item.id() == id)
-            .map(|(style, _)| *style)
+        self.highlight_items.value_for(id)
     }
 
     /// Check the item of `highlight` and uncheck the others.
     pub fn set_key_highlight(&self, highlight: KeyHighlight) {
-        for (style, item) in &self.highlight_items {
-            item.set_checked(*style == highlight);
+        self.highlight_items.check(highlight);
+    }
+
+    /// The lighting effect whose menu item is `id`.
+    pub fn rgb_for(&self, id: &MenuId) -> Option<RgbEffect> {
+        self.rgb_items.value_for(id)
+    }
+
+    /// Check the item of `effect` and uncheck the others.
+    pub fn set_rgb_effect(&self, effect: RgbEffect) {
+        self.rgb_items.check(effect);
+    }
+}
+
+/// Check items of which exactly one is checked, one per value.
+struct CheckGroup<T>(Vec<(T, CheckMenuItem)>);
+
+impl<T: Copy + PartialEq> CheckGroup<T> {
+    fn new(all: &[T], current: T, label: fn(T) -> &'static str) -> Self {
+        Self(
+            all.iter()
+                .map(|&value| {
+                    let item = CheckMenuItem::new(label(value), true, value == current, None);
+                    (value, item)
+                })
+                .collect(),
+        )
+    }
+
+    fn submenu(&self, title: &str) -> Result<Submenu> {
+        let menu = Submenu::new(title, true);
+        for (_, item) in &self.0 {
+            menu.append(item)
+                .with_context(|| format!("append '{title}' menu item"))?;
+        }
+        Ok(menu)
+    }
+
+    fn value_for(&self, id: &MenuId) -> Option<T> {
+        self.0
+            .iter()
+            .find(|(_, item)| item.id() == id)
+            .map(|(value, _)| *value)
+    }
+
+    fn check(&self, value: T) {
+        for (v, item) in &self.0 {
+            item.set_checked(*v == value);
         }
     }
 }
@@ -253,4 +299,28 @@ unsafe extern "system" fn context_menu_proc(
 fn make_icon() -> Result<Icon> {
     let (rgba, w, h) = icon::rgba(ICON_SIZE).ok_or_else(|| anyhow!("render icon pixmap"))?;
     Icon::from_rgba(rgba, w, h).context("convert pixmap to tray icon")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_items_cover_every_effect_and_check_exactly_one() {
+        let group = CheckGroup::new(&RgbEffect::ALL, RgbEffect::Off, RgbEffect::label);
+        let labels: Vec<_> = group.0.iter().map(|(_, i)| i.text()).collect();
+        assert_eq!(
+            labels,
+            ["Apagado", "Fijo", "Respiración", "Ola arcoíris", "Reactivo"]
+        );
+        // muda only keeps the check state of items that are in a menu.
+        let _menu = group.submenu("Luces RGB").unwrap();
+        for effect in RgbEffect::ALL {
+            group.check(effect);
+            for (value, item) in &group.0 {
+                assert_eq!(item.is_checked(), *value == effect);
+                assert_eq!(group.value_for(item.id()), Some(*value));
+            }
+        }
+    }
 }

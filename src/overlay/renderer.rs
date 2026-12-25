@@ -26,13 +26,14 @@ use tiny_skia::{
 
 use crate::battery::BatteryStatus;
 use crate::config::{sanitize_keyboard_scale, Anchor, OverlayConfig, ThemeConfig};
-use crate::config::{KeyHighlight, KeyLegends};
-use crate::keyboard::KeyboardLayout;
+use crate::config::{KeyHighlight, KeyLegends, RgbEffect};
+use crate::keyboard::{KeyboardLayout, LayoutFamily};
 use crate::overlay::keyboard_renderer::{
     build_base_pixmap, cache_layout_glyphs, paint_combo_banners, paint_edit_plate, paint_lit_key,
     paint_lock_leds, paint_resize_glow, ComboBanner, KeyIndicators, KeyboardCache,
     KeyboardCacheKey, KeyboardMetrics, LitKey, LockLeds, ScaledGlyphCache,
 };
+use crate::overlay::rgb::{self, GlowMask, RgbFrame};
 use crate::overlay::styles::{self, KeycapCtx, Style};
 
 /// Gap from the canvas edge to the content (handle or keycaps). Not user-tunable
@@ -161,6 +162,11 @@ pub struct Renderer {
     kb_cache: Option<KeyboardCache>,
     /// Scaled glyph cache for keyboard legends and combo banners.
     kb_glyphs: ScaledGlyphCache,
+    /// Lighting around the keys in the next keyboard frame.
+    pub rgb: RgbFrame,
+    /// Whether letters are drawn uppercase in the next keyboard frame (Shift
+    /// XOR Caps Lock); only generic keyboards follow it.
+    pub uppercase: bool,
     /// Number of times the resting keyboard base pixmap was rasterized.
     #[cfg(test)]
     kb_base_builds: usize,
@@ -190,6 +196,8 @@ impl Renderer {
             handle_rect: None,
             kb_cache: None,
             kb_glyphs: ScaledGlyphCache::default(),
+            rgb: RgbFrame::default(),
+            uppercase: false,
             #[cfg(test)]
             kb_base_builds: 0,
         })
@@ -432,11 +440,14 @@ impl Renderer {
                 channel,
                 fn_lock,
                 show_battery_percent,
+                false,
             ) {
                 self.kb_cache = Some(KeyboardCache {
                     key: cache_key,
                     base,
+                    upper_base: None,
                     metrics,
+                    glow: None,
                 });
                 #[cfg(test)]
                 {
@@ -445,14 +456,50 @@ impl Renderer {
             }
         }
 
-        let Some(cache) = self.kb_cache.as_ref() else {
+        let Some(cache) = self.kb_cache.as_mut() else {
             self.pixmap.fill(Color::TRANSPARENT);
             return &self.pixmap;
         };
 
-        // Fast memcpy of the pre-rendered resting graphite keyboard.
-        self.pixmap.data_mut().copy_from_slice(cache.base.data());
         let metrics = cache.metrics;
+        let uppercase = self.uppercase && layout.family == LayoutFamily::Generic;
+        if uppercase && cache.upper_base.is_none() {
+            cache.upper_base = build_base_pixmap(
+                canvas_w,
+                canvas_h,
+                layout,
+                &metrics,
+                theme,
+                &self.kb_glyphs,
+                legends,
+                battery,
+                channel,
+                fn_lock,
+                show_battery_percent,
+                true,
+            );
+            #[cfg(test)]
+            {
+                self.kb_base_builds += 1;
+            }
+        }
+        let base = match &cache.upper_base {
+            Some(upper) if uppercase => upper,
+            _ => &cache.base,
+        };
+
+        // Fast memcpy of the pre-rendered resting graphite keyboard.
+        self.pixmap.data_mut().copy_from_slice(base.data());
+
+        // Lighting goes under everything that reacts to the keys.
+        if self.rgb.effect == RgbEffect::Off {
+            cache.glow = None;
+        } else if self.rgb.visible() {
+            let glow = cache
+                .glow
+                .get_or_insert_with(|| GlowMask::build(layout, &metrics));
+            rgb::paint(&mut self.pixmap, glow, layout, &metrics, &self.rgb);
+        }
 
         for lit in lit_keys {
             if lit.intensity <= 0.0 {
@@ -468,6 +515,7 @@ impl Renderer {
                     legends,
                     highlight,
                     KeyIndicators { channel, fn_lock },
+                    lit.typed,
                     lit.intensity,
                 );
             }
@@ -779,6 +827,7 @@ fn load_system_font() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::keyboard_renderer::Typed;
 
     fn default_style() -> OverlayConfig {
         OverlayConfig::default()
@@ -997,30 +1046,35 @@ mod tests {
                     .key_index_for_code(crate::keyboard::vk(VK_LCONTROL))
                     .unwrap(),
                 intensity: 1.0,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(VK_LSHIFT))
                     .unwrap(),
                 intensity: 1.0,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(b'T' as u16))
                     .unwrap(),
                 intensity: 1.0,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(VK_MEDIA_PLAY_PAUSE))
                     .unwrap(),
                 intensity: 0.55,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(VK_RIGHT))
                     .unwrap(),
                 intensity: 0.40,
+                typed: Typed::default(),
             },
         ];
 
@@ -1076,30 +1130,35 @@ mod tests {
                     .key_index_for_code(crate::keyboard::vk(VK_LCONTROL))
                     .unwrap(),
                 intensity: 1.0,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(VK_LSHIFT))
                     .unwrap(),
                 intensity: 1.0,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(b'T' as u16))
                     .unwrap(),
                 intensity: 1.0,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(VK_SPACE))
                     .unwrap(),
                 intensity: 0.75,
+                typed: Typed::default(),
             },
             LitKey {
                 index: layout
                     .key_index_for_code(crate::keyboard::vk(VK_F10))
                     .unwrap(),
                 intensity: 0.50,
+                typed: Typed::default(),
             },
         ];
 
@@ -1136,6 +1195,7 @@ mod tests {
                 LitKey {
                     index: lit[2].index,
                     intensity: fade,
+                    typed: Typed::default(),
                 },
                 lit[3],
                 lit[4],
@@ -1202,6 +1262,153 @@ mod tests {
         assert_eq!(renderer.keyboard_base_builds(), 2);
     }
 
+    /// Where the green pixels of a lit key are, as fractions of its cell.
+    fn green_box(
+        layout: &'static KeyboardLayout,
+        index: usize,
+        typed: Typed,
+    ) -> (f32, f32, f32, f32) {
+        let renderer = &mut highlight_renderer(layout);
+        let metrics = KeyboardMetrics::new(layout, false, 1.0, false);
+        let lit = [LitKey {
+            index,
+            intensity: 1.0,
+            typed,
+        }];
+        let frame = highlight_frame(
+            renderer,
+            layout,
+            KeyLegends::Real,
+            KeyHighlight::Legend,
+            &lit,
+        );
+        let (x, y, w, h) = metrics.key_rect(&layout.keys[index]);
+        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (i, p) in frame.pixels().iter().enumerate() {
+            // The content itself, not its faint halo.
+            if is_green(p) && p.green() > 200 {
+                let px = ((i % frame.width() as usize) as f32 - x) / w;
+                let py = ((i / frame.width() as usize) as f32 - y) / h;
+                b = (b.0.min(px), b.1.min(py), b.2.max(px), b.3.max(py));
+            }
+        }
+        assert!(b.2 >= b.0, "nothing lit");
+        b
+    }
+
+    #[test]
+    fn legend_highlight_lights_the_symbol_that_was_typed() {
+        let es = &crate::keyboard::generic::ES;
+        let two = es.keys.iter().position(|k| k.primary == "2").unwrap();
+        let base = green_box(es, two, Typed::default());
+        let shift = green_box(
+            es,
+            two,
+            Typed {
+                shift: true,
+                ..Typed::default()
+            },
+        );
+        let altgr = green_box(
+            es,
+            two,
+            Typed {
+                altgr: true,
+                ..Typed::default()
+            },
+        );
+        // `2` below, `"` above, `@` at the bottom right.
+        assert!(base.1 > 0.45 && base.2 < 0.55, "{base:?}");
+        assert!(shift.3 < 0.55 && shift.2 < 0.55, "{shift:?}");
+        assert!(altgr.0 > 0.5 && altgr.1 > 0.4, "{altgr:?}");
+
+        let mx = crate::keyboard::mx_keys_mini();
+        let win = mx.keys.iter().position(|k| k.primary == "start").unwrap();
+        let start = green_box(mx, win, Typed::default());
+        // Only the Windows half, not the divider or the Mac side.
+        assert!(start.0 > 0.55, "{start:?}");
+
+        let play = mx.keys.iter().position(|k| k.primary == "play").unwrap();
+        let icon = green_box(mx, play, Typed::default());
+        let label = green_box(
+            mx,
+            play,
+            Typed {
+                plain: true,
+                ..Typed::default()
+            },
+        );
+        assert!(label.1 > 0.65 && label.0 > 0.6, "{label:?}");
+        assert!(icon.3 < 0.8 && icon.0 < 0.5, "{icon:?}");
+    }
+
+    #[test]
+    fn fill_highlight_ignores_how_the_key_was_typed_except_letter_case() {
+        let every = Typed {
+            shift: true,
+            altgr: true,
+            caps: true,
+            plain: true,
+        };
+        for (layout, primary) in [
+            (crate::keyboard::mx_keys_mini(), "play"),
+            (crate::keyboard::mx_keys_mini(), "A"),
+            (&crate::keyboard::generic::ES, "2"),
+        ] {
+            let index = layout
+                .keys
+                .iter()
+                .position(|k| k.primary == primary)
+                .unwrap();
+            let renderer = &mut highlight_renderer(layout);
+            let mut fill = |typed| {
+                let lit = [LitKey {
+                    index,
+                    intensity: 1.0,
+                    typed,
+                }];
+                highlight_frame(renderer, layout, KeyLegends::Real, KeyHighlight::Fill, &lit)
+            };
+            assert_eq!(fill(Typed::default()).data(), fill(every).data());
+        }
+    }
+
+    #[test]
+    fn both_letter_cases_are_cached_and_the_mx_has_only_one() {
+        for layout in [
+            &crate::keyboard::generic::US,
+            &crate::keyboard::generic::ES_LA,
+            &crate::keyboard::generic::ES,
+            crate::keyboard::mx_keys_mini(),
+        ] {
+            let renderer = &mut highlight_renderer(layout);
+            let mut rest = |upper| {
+                renderer.uppercase = upper;
+                let frame = highlight_frame(
+                    renderer,
+                    layout,
+                    KeyLegends::Real,
+                    KeyHighlight::Legend,
+                    &[],
+                );
+                (frame, renderer.keyboard_base_builds())
+            };
+            let (lower, _) = rest(false);
+            let (upper, _) = rest(true);
+            let (lower_again, _) = rest(false);
+            let (upper_again, builds) = rest(true);
+            assert_eq!(lower.data(), lower_again.data());
+            assert_eq!(upper.data(), upper_again.data());
+            if layout.family == LayoutFamily::Generic {
+                assert_ne!(lower.data(), upper.data(), "{}", layout.id);
+                assert_eq!(builds, 2, "{}", layout.id);
+            } else {
+                assert_eq!(lower.data(), upper.data());
+                assert_eq!(builds, 1);
+            }
+        }
+    }
+
     /// A renderer sized for `layout` at scale 1.0 without the combo strip.
     fn highlight_renderer(layout: &KeyboardLayout) -> Renderer {
         let metrics = KeyboardMetrics::new(layout, false, 1.0, false);
@@ -1239,7 +1446,11 @@ mod tests {
     }
 
     fn lit_at(index: usize, intensity: f32) -> [LitKey; 1] {
-        [LitKey { index, intensity }]
+        [LitKey {
+            index,
+            intensity,
+            typed: Typed::default(),
+        }]
     }
 
     fn is_green(p: &tiny_skia::PremultipliedColorU8) -> bool {

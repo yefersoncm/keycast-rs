@@ -13,6 +13,7 @@
 
 pub mod keyboard_renderer;
 pub mod renderer;
+mod rgb;
 pub mod styles;
 mod svg_icon;
 pub mod window;
@@ -36,8 +37,9 @@ use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::config::{
-    sanitize_keyboard_max_keys, sanitize_keyboard_scale, Anchor, DisplayMode, HotkeysConfig,
-    KeyHighlight, KeyLegends, OverlayConfig,
+    sanitize_keyboard_max_keys, sanitize_keyboard_rgb_brightness, sanitize_keyboard_rgb_speed,
+    sanitize_keyboard_scale, Anchor, DisplayMode, HotkeysConfig, KeyHighlight, KeyLegends,
+    OverlayConfig, RgbEffect,
 };
 use crate::events::{KeyId, LabelOptions, Modifiers, RenderCommand};
 use crate::filter::Filter;
@@ -46,8 +48,9 @@ use crate::monitors;
 use crate::telemetry::Telemetry;
 use crate::ui::tray::{self, Tray};
 
-use keyboard_renderer::{ComboBanner, KeyboardMetrics, LitKey, LockLeds};
+use keyboard_renderer::{ComboBanner, KeyboardMetrics, LitKey, LockLeds, Typed};
 use renderer::{DrawItem, Renderer};
+use rgb::{RgbFrame, Ripple, CYCLE_SECS};
 use window::LayeredWindow;
 
 /// Default canvas size in [`DisplayMode::Keys`]. The window is click-through
@@ -57,6 +60,16 @@ const KEYS_CANVAS_H: u32 = 160;
 
 /// Release fade-out duration for illuminated keys in [`DisplayMode::Keyboard`].
 const KEYBOARD_KEY_FADE: Duration = Duration::from_millis(120);
+
+/// Frame interval of the RGB lighting effects (~30 fps); key fades keep
+/// [`FRAME`].
+const RGB_FRAME: Duration = Duration::from_millis(33);
+
+/// How long a press stays lit with the reactive effect, at speed 1.
+const RIPPLE_LIFE: Duration = Duration::from_millis(600);
+
+/// Most presses the reactive effect lights at once (the oldest drop).
+const MAX_RIPPLES: usize = 16;
 
 /// Compute the overlay canvas dimensions `(width, height)` in pixels for `config`.
 pub fn canvas_size_for(config: &OverlayConfig) -> (u32, u32) {
@@ -163,6 +176,8 @@ struct KbKeyEntry {
     /// When the key was pressed (drives the [`MAX_HELD`] auto-release safeguard).
     born: Instant,
     state: KeyState,
+    /// How it was typed, kept until its fade ends.
+    typed: Typed,
 }
 
 /// Add a press to a row of keycaps, keeping at most `max` (the oldest drop):
@@ -341,6 +356,14 @@ struct OverlayApp {
     /// most `keyboard_max_keys`. With one, it counts as held while any key of
     /// the keyboard is; with more, each entry follows its own key.
     kb_combo: VecDeque<Keycap>,
+    /// Presses lit by the reactive RGB effect: `(key index, when)`.
+    kb_ripples: Vec<(usize, Instant)>,
+    /// Start of the clock the RGB effects run on.
+    rgb_epoch: Instant,
+    /// When the last keyboard frame was drawn (paces the RGB effects).
+    last_rgb_frame: Instant,
+    /// When the overlay was last redrawn (paces animations to [`FRAME`]).
+    last_frame: Instant,
     /// Caps Lock toggle state, mirrored by the keyboard's Caps Lock LED.
     caps_on: bool,
     /// Num Lock and Scroll Lock toggle states, for the generic keyboards' LEDs.
@@ -469,6 +492,10 @@ impl OverlayApp {
             keycaps: VecDeque::new(),
             kb_keys: HashMap::new(),
             kb_combo: VecDeque::new(),
+            kb_ripples: Vec::new(),
+            rgb_epoch: Instant::now(),
+            last_rgb_frame: Instant::now(),
+            last_frame: Instant::now(),
             caps_on: false,
             num_on: false,
             scroll_on: false,
@@ -595,6 +622,87 @@ impl OverlayApp {
         }
     }
 
+    /// Switch the lighting around the keys (from the tray), redraw and save
+    /// the choice, keeping the tray's checks in step.
+    fn set_rgb_effect(&mut self, effect: RgbEffect) {
+        if self.config.keyboard_rgb != effect {
+            self.config.keyboard_rgb = effect;
+            self.kb_ripples.clear();
+            self.last_empty = false;
+            self.request_redraw();
+            match crate::config::Config::load_or_default() {
+                Ok(mut cfg) => {
+                    cfg.overlay.keyboard_rgb = effect;
+                    if let Err(e) = cfg.save() {
+                        log::error!("Failed to save RGB effect: {e}");
+                    }
+                }
+                Err(e) => log::error!("Failed to load config to save RGB effect: {e}"),
+            }
+        }
+        // Also after a click on the item already checked, which muda unchecked.
+        if let Some(tray) = &self.tray {
+            tray.set_rgb_effect(effect);
+        }
+    }
+
+    /// Whether the lighting changes by itself right now, so frames are due.
+    fn rgb_animating(&self) -> bool {
+        self.config.display_mode == DisplayMode::Keyboard
+            && !self.kb_minimized
+            && !self.edit_mode
+            && sanitize_keyboard_rgb_brightness(self.config.keyboard_rgb_brightness) >= 0.01
+            && match self.config.keyboard_rgb {
+                RgbEffect::Off | RgbEffect::Static => false,
+                RgbEffect::Breathing | RgbEffect::Wave => true,
+                RgbEffect::Reactive => !self.kb_ripples.is_empty(),
+            }
+    }
+
+    /// How long a press stays lit with the reactive effect.
+    fn ripple_life(&self) -> Duration {
+        RIPPLE_LIFE.div_f32(sanitize_keyboard_rgb_speed(self.config.keyboard_rgb_speed))
+    }
+
+    /// The lighting of the frame drawn at `now`.
+    fn rgb_frame(&self, now: Instant) -> RgbFrame {
+        let speed = f64::from(sanitize_keyboard_rgb_speed(self.config.keyboard_rgb_speed));
+        let cycles =
+            now.saturating_duration_since(self.rgb_epoch).as_secs_f64() * speed / CYCLE_SECS;
+        let life = self.ripple_life();
+        RgbFrame {
+            effect: self.config.keyboard_rgb,
+            color: self.config.keyboard_rgb_color,
+            // Folded down to the top bar there are no keys to light.
+            brightness: if self.kb_minimized {
+                0.0
+            } else {
+                sanitize_keyboard_rgb_brightness(self.config.keyboard_rgb_brightness)
+            },
+            phase: cycles.fract() as f32,
+            ripples: self
+                .kb_ripples
+                .iter()
+                .map(|&(key, at)| Ripple {
+                    key,
+                    progress: linear_progress(at, now, life),
+                })
+                .collect(),
+        }
+    }
+
+    /// Light the surroundings of a pressed key (reactive effect).
+    fn add_ripple(&mut self, key_index: usize, at: Instant) {
+        if self.config.keyboard_rgb != RgbEffect::Reactive || self.kb_minimized {
+            return;
+        }
+        self.kb_ripples.retain(|&(key, _)| key != key_index);
+        if self.kb_ripples.len() >= MAX_RIPPLES {
+            self.kb_ripples.remove(0);
+        }
+        self.kb_ripples.push((key_index, at));
+    }
+
     /// Drain tray menu clicks and act on them. Polled each loop turn; clicks
     /// arrive as messages on this thread, so the winit pump wakes us to handle
     /// them here alongside the drag polling.
@@ -636,6 +744,9 @@ impl OverlayApp {
             } else if let Some(highlight) = self.tray.as_ref().and_then(|t| t.highlight_for(&id)) {
                 log::info!("Tray: Al pulsar una tecla = {}", highlight.label());
                 self.set_key_highlight(highlight);
+            } else if let Some(effect) = self.tray.as_ref().and_then(|t| t.rgb_for(&id)) {
+                log::info!("Tray: Luces RGB = {}", effect.label());
+                self.set_rgb_effect(effect);
             } else if id == show_keys_id {
                 // muda already flipped the checkmark, so this is the new state:
                 // checked = showing keys, hence paused = !checked.
@@ -801,6 +912,7 @@ impl OverlayApp {
         let old_view = (old_view.0.id, old_view.1);
         let old_font = self.config.font_size;
         let old_highlight = self.config.keyboard_highlight;
+        let old_rgb = self.config.keyboard_rgb;
         let old_click_through = self.effective_click_through();
         let old_size = (self.canvas_w, self.canvas_h);
 
@@ -823,6 +935,12 @@ impl OverlayApp {
         if self.config.keyboard_highlight != old_highlight {
             if let Some(tray) = &self.tray {
                 tray.set_key_highlight(self.config.keyboard_highlight);
+            }
+        }
+        if self.config.keyboard_rgb != old_rgb {
+            self.kb_ripples.clear();
+            if let Some(tray) = &self.tray {
+                tray.set_rgb_effect(self.config.keyboard_rgb);
             }
         }
         if !self.config.keyboard_show_combo {
@@ -1013,6 +1131,7 @@ impl OverlayApp {
         self.keycaps.clear();
         self.kb_keys.clear();
         self.kb_combo.clear();
+        self.kb_ripples.clear();
     }
 
     /// Whether the overlay window should have `WS_EX_TRANSPARENT` enabled.
@@ -1079,15 +1198,18 @@ impl OverlayApp {
                     return false;
                 }
             }
+            let typed = self.typed(key_id, mods);
             self.kb_keys.insert(
                 key_id,
                 KbKeyEntry {
                     key_index,
                     born,
                     state: KeyState::Held,
+                    typed,
                 },
             );
             changed = true;
+            self.add_ripple(key_index, born);
             // fn never reports itself: light it with a key only fn produces
             // (on the MX Keys Mini, the only keyboard drawn with fn).
             if layout.family == crate::keyboard::LayoutFamily::MxKeysMini
@@ -1100,6 +1222,7 @@ impl OverlayApp {
                             key_index: fn_index,
                             born,
                             state: KeyState::Held,
+                            typed,
                         },
                     );
                 }
@@ -1142,6 +1265,66 @@ impl OverlayApp {
         }
 
         changed
+    }
+
+    /// How a key going down now is typed. AltGr is Ctrl+Alt with the right Alt
+    /// itself held, as the hook tells it apart from a plain Ctrl+Alt.
+    fn typed(&self, key_id: KeyId, mods: Modifiers) -> Typed {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let vk = key_id.0;
+        Typed {
+            shift: mods.shift,
+            altgr: mods.ctrl && mods.alt && self.kb_key_held(VK_RMENU),
+            caps: self.caps_on,
+            plain: (u32::from(VK_F1)..=u32::from(VK_F12)).contains(&vk)
+                || vk == u32::from(VK_INSERT)
+                || vk == u32::from(VK_DELETE),
+        }
+    }
+
+    fn kb_key_held(&self, vk: u16) -> bool {
+        self.kb_keys
+            .get(&(u32::from(vk), 0))
+            .is_some_and(|e| matches!(e.state, KeyState::Held))
+    }
+
+    /// Whether the keyboard shows uppercase letters: Shift XOR Caps Lock. Read
+    /// from the held keys, so a Shift cleared or auto-released never sticks.
+    fn uppercase(&self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let shift = [VK_LSHIFT, VK_RSHIFT, VK_SHIFT]
+            .into_iter()
+            .any(|vk| self.kb_key_held(vk));
+        shift ^ self.caps_on
+    }
+
+    /// The keys to light at `now`. Where several presses light one key, the
+    /// strongest (then newest) one says how it was typed.
+    fn lit_keys(&self, now: Instant) -> Vec<LitKey> {
+        let mut lit: Vec<(LitKey, Instant)> = Vec::with_capacity(self.kb_keys.len());
+        for entry in self.kb_keys.values() {
+            let intensity = match entry.state {
+                KeyState::Held => 1.0,
+                KeyState::Released { at } => 1.0 - linear_progress(at, now, KEYBOARD_KEY_FADE),
+            };
+            if intensity <= 0.0 {
+                continue;
+            }
+            let new = LitKey {
+                index: entry.key_index,
+                intensity,
+                typed: entry.typed,
+            };
+            match lit.iter_mut().find(|(l, _)| l.index == new.index) {
+                Some(old) => {
+                    if (intensity, entry.born) > (old.0.intensity, old.1) {
+                        *old = (new, entry.born);
+                    }
+                }
+                None => lit.push((new, entry.born)),
+            }
+        }
+        lit.into_iter().map(|(l, _)| l).collect()
     }
 
     /// Handle a key release, returning `true` if a held key transitioned to released.
@@ -1236,6 +1419,10 @@ impl OverlayApp {
         if self.kb_keys.len() != before_kb {
             changed = true;
         }
+        let life = self.ripple_life();
+        let before_ripples = self.kb_ripples.len();
+        self.kb_ripples.retain(|&(_, at)| now < at + life);
+        changed |= self.kb_ripples.len() != before_ripples;
 
         if !self.config.keyboard_show_combo {
             changed |= !self.kb_combo.is_empty();
@@ -1273,8 +1460,12 @@ impl OverlayApp {
 
     /// Render the current frame and present it.
     fn redraw(&mut self) {
+        self.last_frame = Instant::now();
         let now = self.effective_now();
         let _ = self.prune(now);
+        let rgb = self.rgb_frame(now);
+        let lit_keys = self.lit_keys(now);
+        let uppercase = self.uppercase();
 
         let (Some(renderer), Some(layered)) = (self.renderer.as_mut(), self.layered.as_ref())
         else {
@@ -1283,6 +1474,9 @@ impl OverlayApp {
 
         if self.config.display_mode == DisplayMode::Keyboard {
             let (layout, numpad) = keyboard_view(&self.config);
+            renderer.rgb = rgb;
+            renderer.uppercase = uppercase;
+            self.last_rgb_frame = Instant::now();
             let locks = LockLeds {
                 caps: self.caps_on,
                 num: self.num_on,
@@ -1319,25 +1513,6 @@ impl OverlayApp {
                 unsafe { layered.present(pixmap, self.config.x, self.config.y) };
                 self.last_empty = false;
                 return;
-            }
-
-            let mut lit_keys: Vec<LitKey> = Vec::with_capacity(self.kb_keys.len());
-            for entry in self.kb_keys.values() {
-                let intensity = match entry.state {
-                    KeyState::Held => 1.0,
-                    KeyState::Released { at } => 1.0 - linear_progress(at, now, KEYBOARD_KEY_FADE),
-                };
-                if intensity <= 0.0 {
-                    continue;
-                }
-                if let Some(existing) = lit_keys.iter_mut().find(|l| l.index == entry.key_index) {
-                    existing.intensity = existing.intensity.max(intensity);
-                } else {
-                    lit_keys.push(LitKey {
-                        index: entry.key_index,
-                        intensity,
-                    });
-                }
             }
 
             let banners = if self.config.keyboard_show_combo {
@@ -1618,6 +1793,9 @@ impl OverlayApp {
                     for kc in self.keycaps.iter_mut().chain(self.kb_combo.iter_mut()) {
                         delay_keycap(kc, delta);
                     }
+                    for (_, at) in &mut self.kb_ripples {
+                        *at = at.checked_add(delta).unwrap_or(*at);
+                    }
                     for entry in self.kb_keys.values_mut() {
                         entry.born = entry.born.checked_add(delta).unwrap_or(entry.born);
                         if let KeyState::Released { at } = &mut entry.state {
@@ -1750,12 +1928,11 @@ impl OverlayApp {
 
     /// Whether this right-button event at the canvas point opens the context
     /// menu: on release over the top bar, and not in the middle of a drag or
-    /// resize.
-    fn opens_context_menu(&self, state: ElementState, px: f32, py: f32) -> bool {
-        state == ElementState::Released
-            && !self.dragging
-            && self.resizing.is_none()
-            && self.on_top_bar_canvas(px, py)
+    /// resize. Those need the left button held (`left_down`): without it, a
+    /// leftover drag state must not keep the menu from opening.
+    fn opens_context_menu(&self, state: ElementState, left_down: bool, px: f32, py: f32) -> bool {
+        let moving = left_down && (self.dragging || self.resizing.is_some());
+        state == ElementState::Released && !moving && self.on_top_bar_canvas(px, py)
     }
 
     /// Open the tray's menu at the cursor.
@@ -2080,6 +2257,14 @@ impl OverlayApp {
         if let Some(until) = self.fn_lock_flash_until {
             next_wake = earliest(next_wake, until);
         }
+        if self.rgb_animating() {
+            let mut frame = self.last_rgb_frame + RGB_FRAME;
+            if frame <= real_now {
+                // Due now (`about_to_wait` draws it): wake for the next one.
+                frame = real_now + RGB_FRAME;
+            }
+            next_wake = earliest(next_wake, frame);
+        }
         (
             false,
             next_wake.expect("monitor/config polls always schedule a wake"),
@@ -2120,6 +2305,7 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
                 showing,
                 self.config.display_mode,
                 self.config.keyboard_highlight,
+                self.config.keyboard_rgb,
             ) {
                 Ok(t) => self.tray = Some(t),
                 Err(e) => log::error!("Tray icon unavailable: {e:?}"),
@@ -2159,8 +2345,10 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             } => {
                 // SAFETY: always safe to call.
                 let (cx, cy) = unsafe { window::cursor_pos() };
+                // SAFETY: always safe to call.
+                let left_down = unsafe { window::left_button_down() };
                 let (px, py) = (cx - self.config.x, cy - self.config.y);
-                if self.opens_context_menu(state, px as f32, py as f32) {
+                if self.opens_context_menu(state, left_down, px as f32, py as f32) {
                     self.show_context_menu();
                 }
             }
@@ -2315,11 +2503,29 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             self.request_redraw();
         }
 
-        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
         // While dragging, poll_drag already requested any needed redraw.
-        if animating && !self.dragging {
+        let (frame_due, wake_at) = if animating && !self.dragging {
+            pace_frame(real_now, self.last_frame, wake_at)
+        } else {
+            (false, wake_at)
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
+        let rgb_due = self.rgb_animating() && real_now >= self.last_rgb_frame + RGB_FRAME;
+        if frame_due || rgb_due {
             self.request_redraw();
         }
+    }
+}
+
+/// Whether an animation frame is due at `now`, and when to wake next. A redraw
+/// makes the event loop run again at once, so asking for the next one before
+/// [`FRAME`] has passed would redraw nonstop.
+fn pace_frame(now: Instant, last_frame: Instant, wake_at: Instant) -> (bool, Instant) {
+    let next = last_frame + FRAME;
+    if now >= next {
+        (true, wake_at)
+    } else {
+        (false, next)
     }
 }
 
@@ -2863,12 +3069,12 @@ mod tests {
             m.chassis_y + m.chassis_h * 0.5,
         );
         let opens = |app: &OverlayApp, (x, y): (f32, f32)| {
-            app.opens_context_menu(ElementState::Released, x, y)
+            app.opens_context_menu(ElementState::Released, true, x, y)
         };
 
         for p in on_bar {
             assert!(opens(&app, p), "{p:?}");
-            assert!(!app.opens_context_menu(ElementState::Pressed, p.0, p.1));
+            assert!(!app.opens_context_menu(ElementState::Pressed, false, p.0, p.1));
         }
         assert!(!opens(&app, keys));
         // Above the bar is see-through.
@@ -2882,6 +3088,9 @@ mod tests {
 
         app.dragging = true;
         assert!(!opens(&app, bar));
+        // The left button is up: the drag is over, whatever the state says.
+        let p = bar;
+        assert!(app.opens_context_menu(ElementState::Released, false, p.0, p.1));
         app.dragging = false;
 
         // Click-through (drag disabled) unless editing the position.
@@ -2910,6 +3119,92 @@ mod tests {
         assert!(animating);
         assert_eq!(wake_at, real_now + FRAME);
         assert!(wake_at > real_now);
+    }
+
+    /// A generic keyboard app; `key` presses one by virtual key.
+    fn generic_app(layout: &str) -> OverlayApp {
+        let mut app = banner_app(1);
+        app.config.keyboard_layout = layout.into();
+        app
+    }
+
+    fn hold(app: &mut OverlayApp, vk: u16, scan: u16, mods: Modifiers, at: Instant) {
+        let phys = (scan != 0).then(|| crate::keyboard::sc(scan));
+        app.press((u32::from(vk), 0), phys, String::new(), at, mods);
+    }
+
+    #[test]
+    fn letters_are_uppercase_while_shift_xor_caps_and_never_stick() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let t = Instant::now();
+        let up = |n| t + Duration::from_millis(n);
+        for layout in ["generic-us", "generic-es-la", "generic-es"] {
+            for (shift, scan) in [(VK_LSHIFT, 0x2A), (VK_RSHIFT, 0x36)] {
+                let mut app = generic_app(layout);
+                for caps in [false, true] {
+                    app.caps_on = caps;
+                    assert_eq!(app.uppercase(), caps, "{layout}");
+                    hold(&mut app, shift, scan, no_mods(), t);
+                    assert_eq!(app.uppercase(), !caps, "{layout}");
+                    app.release((u32::from(shift), 0), up(10));
+                    assert_eq!(app.uppercase(), caps, "{layout}");
+                }
+                app.caps_on = false;
+                // A missed release, a cleared overlay.
+                hold(&mut app, shift, scan, no_mods(), up(20));
+                app.prune(up(20) + MAX_HELD);
+                assert!(!app.uppercase());
+                hold(&mut app, shift, scan, no_mods(), up(30) + MAX_HELD);
+                app.clear_active_keys();
+                assert!(!app.uppercase());
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_keeps_how_it_was_typed_until_its_fade_ends() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut app = generic_app("generic-es");
+        let shift = Modifiers {
+            shift: true,
+            ..no_mods()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..no_mods()
+        };
+        let typed_of = |app: &OverlayApp, vk: u16| app.kb_keys[&(u32::from(vk), 0)].typed;
+
+        hold(&mut app, VK_LSHIFT, 0x2A, no_mods(), t);
+        hold(&mut app, b'2'.into(), 0x03, shift, t);
+        app.release((u32::from(VK_LSHIFT), 0), ms(10));
+        // Auto-repeat without Shift changes nothing.
+        hold(&mut app, b'2'.into(), 0x03, no_mods(), ms(15));
+        app.release((u32::from(b'2'), 0), ms(20));
+        let two = app.kb_keys[&(u32::from(b'2'), 0)].key_index;
+        let lit = app.lit_keys(ms(40));
+        assert!(lit.iter().any(|l| l.index == two && l.typed.shift));
+
+        // Ctrl+Alt is AltGr only with the right Alt itself held.
+        hold(&mut app, b'E'.into(), 0x12, ctrl_alt, ms(50));
+        assert!(!typed_of(&app, b'E'.into()).altgr);
+        hold(&mut app, VK_RMENU, 0, ctrl_alt, ms(60));
+        hold(&mut app, b'3'.into(), 0x04, ctrl_alt, ms(60));
+        assert!(typed_of(&app, b'3'.into()).altgr);
+
+        // The top row: the F-key itself or its special function.
+        let mut app = banner_app(1);
+        hold(&mut app, VK_F10, 0, no_mods(), t);
+        assert!(typed_of(&app, VK_F10).plain);
+        hold(&mut app, VK_MEDIA_PLAY_PAUSE, 0, no_mods(), ms(5));
+        assert!(!typed_of(&app, VK_MEDIA_PLAY_PAUSE).plain);
+        // Both light one key: the newest press wins.
+        let play = app.kb_keys[&(u32::from(VK_F10), 0)].key_index;
+        let lit = app.lit_keys(ms(10));
+        assert!(!lit.iter().find(|l| l.index == play).unwrap().typed.plain);
     }
 
     fn no_mods() -> Modifiers {
@@ -3308,6 +3603,67 @@ mod tests {
     }
 
     #[test]
+    fn only_moving_rgb_effects_wake_for_frames_and_never_in_the_past() {
+        let mut app = banner_app(1);
+        app.config.drag_enabled = false;
+        let now = Instant::now() + Duration::from_secs(1);
+        app.last_monitor_check = now;
+        app.last_config_check = now;
+        for effect in RgbEffect::ALL {
+            app.config.keyboard_rgb = effect;
+            let moving = matches!(effect, RgbEffect::Breathing | RgbEffect::Wave);
+            assert_eq!(app.rgb_animating(), moving, "{effect:?}");
+            // Just drawn, and long overdue.
+            for last in [now, now - Duration::from_secs(5)] {
+                app.last_rgb_frame = last;
+                let (animating, wake) = app.compute_next_wake(now);
+                assert!(!animating, "{effect:?} must not run at the key fade rate");
+                assert!(wake > now);
+                assert_eq!(wake == now + RGB_FRAME, moving, "{effect:?}");
+            }
+        }
+        app.config.keyboard_rgb = RgbEffect::Wave;
+        app.config.keyboard_rgb_brightness = 0.0;
+        assert!(!app.rgb_animating());
+        app.config.keyboard_rgb_brightness = 0.7;
+        app.kb_minimized = true;
+        assert!(!app.rgb_animating());
+        app.kb_minimized = false;
+        app.config.display_mode = DisplayMode::Keys;
+        assert!(!app.rgb_animating());
+    }
+
+    #[test]
+    fn reactive_presses_light_until_they_expire_then_the_keyboard_is_idle() {
+        let mut app = banner_app(1);
+        app.config.keyboard_rgb = RgbEffect::Reactive;
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        tap(&mut app, KEY_A, "a", t);
+        assert_eq!(app.kb_ripples.len(), 1);
+        assert_eq!(
+            app.kb_ripples[0].0,
+            crate::keyboard::mx_keys_mini()
+                .key_index_for_code(KEY_A)
+                .unwrap()
+        );
+        app.prune(ms(400));
+        assert!(app.rgb_animating());
+        assert!(app.prune(ms(601)), "the last frame must be cleared");
+        assert!(app.kb_ripples.is_empty() && !app.rgb_animating());
+
+        // Twice as fast, half as long.
+        app.config.keyboard_rgb_speed = 2.0;
+        tap(&mut app, KEY_A, "a", ms(1000));
+        app.prune(ms(1301));
+        assert!(app.kb_ripples.is_empty());
+
+        app.config.keyboard_rgb = RgbEffect::Wave;
+        tap(&mut app, KEY_A, "a", ms(2000));
+        assert!(app.kb_ripples.is_empty());
+    }
+
+    #[test]
     fn stuck_banner_never_schedules_a_wake_in_the_past() {
         let mut app = app();
         app.config.display_mode = DisplayMode::Keyboard;
@@ -3336,5 +3692,17 @@ mod tests {
         app.prune(settled);
         let (_, wake) = app.compute_next_wake(settled);
         assert!(wake > settled);
+    }
+
+    #[test]
+    fn animation_frames_are_paced() {
+        let last = Instant::now();
+        let early = last + Duration::from_millis(3);
+        assert_eq!(
+            pace_frame(early, last, early + FRAME),
+            (false, last + FRAME)
+        );
+        let due = last + FRAME;
+        assert_eq!(pace_frame(due, last, due + FRAME), (true, due + FRAME));
     }
 }

@@ -16,7 +16,8 @@ use anyhow::Result;
 
 use crate::config::{
     Anchor, Config, DisplayMode, KeyHighlight, KeyLegends, LabelMode, NumpadMode, OverlayConfig,
-    KEYBOARD_MAX_KEYS_MAX, KEYBOARD_SCALE_MAX, KEYBOARD_SCALE_MIN,
+    RgbEffect, KEYBOARD_MAX_KEYS_MAX, KEYBOARD_RGB_SPEED_MAX, KEYBOARD_RGB_SPEED_MIN,
+    KEYBOARD_SCALE_MAX, KEYBOARD_SCALE_MIN,
 };
 use crate::filter::{AppRule, FilterMode, SmartAction};
 use crate::monitors::{self, Monitor};
@@ -746,6 +747,7 @@ impl SettingsApp {
                     ui.radio_value(&mut self.config.overlay.keyboard_highlight, value, text);
                 }
             });
+            rgb_controls(ui, &mut self.config.overlay);
 
             ui.add(
                 egui::Slider::new(
@@ -917,6 +919,42 @@ fn filter_label(mode: FilterMode) -> &'static str {
         FilterMode::Hotkeys => "Solo atajos",
         FilterMode::Smart => "Smart",
     }
+}
+
+/// The "Luces RGB" selector and the controls its effect uses.
+fn rgb_controls(ui: &mut egui::Ui, overlay: &mut OverlayConfig) {
+    egui::ComboBox::from_label("Luces RGB")
+        .selected_text(overlay.keyboard_rgb.label())
+        .show_ui(ui, |ui| {
+            for value in RgbEffect::ALL {
+                ui.selectable_value(&mut overlay.keyboard_rgb, value, value.label());
+            }
+        });
+    let effect = overlay.keyboard_rgb;
+    if effect == RgbEffect::Off {
+        return;
+    }
+    if effect.uses_color() {
+        ui.horizontal(|ui| {
+            ui.label("Color:");
+            ui.color_edit_button_srgb(&mut overlay.keyboard_rgb_color);
+        });
+    }
+    if effect.is_animated() {
+        ui.add(
+            egui::Slider::new(
+                &mut overlay.keyboard_rgb_speed,
+                KEYBOARD_RGB_SPEED_MIN..=KEYBOARD_RGB_SPEED_MAX,
+            )
+            .step_by(0.05)
+            .text("Velocidad"),
+        );
+    }
+    ui.add(
+        egui::Slider::new(&mut overlay.keyboard_rgb_brightness, 0.0..=1.0)
+            .step_by(0.05)
+            .text("Brillo"),
+    );
 }
 
 /// Color picker bound to a `[u8; 4]` straight RGBA tuple in the config.

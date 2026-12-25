@@ -8,9 +8,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **RGB lighting around the keys** in keyboard mode, for every layout
+  (`keyboard_rgb = "off" | "static" | "breathing" | "wave" | "reactive"`, off by
+  default), with `keyboard_rgb_color`, `keyboard_rgb_speed`, and
+  `keyboard_rgb_brightness`. Chosen in *Settings → Apariencia* or the tray
+  submenu *Luces RGB*. Animated effects redraw at about 30 fps; the reactive
+  one only while a press is still lit.
 - **Pressed-key style** in keyboard mode (`keyboard_highlight = "fill" |
   "legend"`): the accent keycap as before, or only the key's content glowing
-  green. Chosen in *Settings → Apariencia* or the tray submenu
+  green, and of that only what the press produced (the lower, Shift or AltGr
+  symbol; the Windows half of a double modifier; on the MX Keys Mini top row,
+  the icon or the small `F1`–`F12` label). Chosen in *Settings → Apariencia* or the tray submenu
   *Al pulsar una tecla*.
 - **Right-click on the keyboard's top bar** opens the same menu as the tray icon.
 - **Last N keys above the keyboard** (`keyboard_max_keys`, default `1`): the
@@ -25,6 +33,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   digit, operator, or keypad Enter is pressed and is remembered
   (`keyboard_numpad_detected`). New `keyboard_numpad = "auto" | "show" | "hide"`
   setting in *Settings → Apariencia*.
+- **Letter case** on the generic keyboards: letters are lowercase at rest and
+  uppercase while Shift XOR Caps Lock is active, as typing would produce them.
 - **Num Lock and Scroll Lock LEDs** (alongside Caps Lock) on the generic keyboards.
 - **Automatic layout**: `keyboard_layout = "auto"` uses the MX Keys Mini drawing
   when an MX Keys Mini is found over HID++ (Logi Bolt receiver; Bluetooth is
@@ -44,6 +54,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- High CPU use while typing: fading keys redrew nonstop instead of at ~60 fps.
 - The extra `Ctrl` that Windows sends with AltGr (and the `Shift` it fakes
   around keypad keys) no longer lights a key in keyboard mode.
 

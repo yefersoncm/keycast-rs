@@ -19,6 +19,31 @@ fn serialize_two_decimals<S: serde::Serializer>(value: &f32, ser: S) -> Result<S
     ser.serialize_f64(clean)
 }
 
+/// Range of `keyboard_rgb_speed`.
+pub const KEYBOARD_RGB_SPEED_MIN: f32 = 0.25;
+pub const KEYBOARD_RGB_SPEED_MAX: f32 = 4.0;
+
+/// Clamp `keyboard_rgb_speed` from `config.toml` into `0.25..=4.0`.
+pub fn sanitize_keyboard_rgb_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(KEYBOARD_RGB_SPEED_MIN, KEYBOARD_RGB_SPEED_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Clamp `keyboard_rgb_brightness` from `config.toml` into `0.0..=1.0`.
+pub fn sanitize_keyboard_rgb_brightness(brightness: f32) -> f32 {
+    if brightness.is_finite() {
+        brightness.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_RGB_BRIGHTNESS
+    }
+}
+
+/// Default `keyboard_rgb_brightness`.
+pub const DEFAULT_RGB_BRIGHTNESS: f32 = 0.7;
+
 /// Most combinations the banner above the on-screen keyboard can show.
 pub const KEYBOARD_MAX_KEYS_MAX: usize = 20;
 
@@ -89,6 +114,63 @@ impl KeyHighlight {
             KeyHighlight::Fill => "Tecla resaltada",
             KeyHighlight::Legend => "Contenido en verde",
         }
+    }
+}
+
+/// Lighting around the keys of the on-screen keyboard, as on a backlit
+/// keyboard. Independent from [`KeyHighlight`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RgbEffect {
+    /// No lighting.
+    #[default]
+    Off,
+    /// One steady color.
+    Static,
+    /// That color pulsing.
+    Breathing,
+    /// Rainbow hues travelling across the board.
+    Wave,
+    /// Dark until a key is pressed: its surroundings light in the chosen
+    /// color, spread to the neighbors and fade.
+    Reactive,
+}
+
+impl RgbEffect {
+    /// All effects, in the order Settings and the tray menu offer them.
+    pub const ALL: [RgbEffect; 5] = [
+        RgbEffect::Off,
+        RgbEffect::Static,
+        RgbEffect::Breathing,
+        RgbEffect::Wave,
+        RgbEffect::Reactive,
+    ];
+
+    /// Name shown in Settings and in the tray menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            RgbEffect::Off => "Apagado",
+            RgbEffect::Static => "Fijo",
+            RgbEffect::Breathing => "Respiración",
+            RgbEffect::Wave => "Ola arcoíris",
+            RgbEffect::Reactive => "Reactivo",
+        }
+    }
+
+    /// Whether it is drawn in `keyboard_rgb_color`.
+    pub fn uses_color(self) -> bool {
+        matches!(
+            self,
+            RgbEffect::Static | RgbEffect::Breathing | RgbEffect::Reactive
+        )
+    }
+
+    /// Whether it changes over time, so `keyboard_rgb_speed` matters.
+    pub fn is_animated(self) -> bool {
+        matches!(
+            self,
+            RgbEffect::Breathing | RgbEffect::Wave | RgbEffect::Reactive
+        )
     }
 }
 
@@ -237,6 +319,21 @@ pub struct OverlayConfig {
     /// How a pressed key is shown on the on-screen keyboard: `"fill"` (accent
     /// keycap) or `"legend"` (green content only).
     pub keyboard_highlight: KeyHighlight,
+
+    /// Lighting around the keys of the on-screen keyboard: `"off"`,
+    /// `"static"`, `"breathing"`, `"wave"` or `"reactive"`.
+    pub keyboard_rgb: RgbEffect,
+
+    /// Color (RGB) of the `static`, `breathing` and `reactive` lighting.
+    pub keyboard_rgb_color: [u8; 3],
+
+    /// Speed multiplier (`0.25`–`4.0`) of the animated lighting effects.
+    #[serde(serialize_with = "serialize_two_decimals")]
+    pub keyboard_rgb_speed: f32,
+
+    /// Brightness (`0.0`–`1.0`) of the lighting.
+    #[serde(serialize_with = "serialize_two_decimals")]
+    pub keyboard_rgb_brightness: f32,
 }
 
 impl Default for OverlayConfig {
@@ -275,6 +372,11 @@ impl Default for OverlayConfig {
             keyboard_max_keys: 1,
             keyboard_legends: KeyLegends::Real,
             keyboard_highlight: KeyHighlight::Fill,
+            keyboard_rgb: RgbEffect::Off,
+            // Violet: unlike the blue fill and the green legend.
+            keyboard_rgb_color: [176, 72, 255],
+            keyboard_rgb_speed: 1.0,
+            keyboard_rgb_brightness: DEFAULT_RGB_BRIGHTNESS,
         }
     }
 }

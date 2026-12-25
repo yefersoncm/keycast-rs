@@ -45,7 +45,7 @@ location is shown in *Settings → General*.
 | `coalesce_modifiers` | `false` | When true, a press into a chord-in-progress replaces the existing keycap instead of stacking (Ctrl → Shift → S shows as one growing chip). |
 | `keep_until_pushed` | `false` | When true, keycaps never fade — they stay until `max_keys` pushes them off. Pair with `max_keys = 1` for a "last key only" demo mode. |
 | `display_mode` | `keys` | `keys` renders traditional loose keycaps; `keyboard` renders a full live on-screen keyboard that highlights held keys simultaneously (with a ~120 ms release fade). |
-| `keyboard_layout` | `auto` | On-screen keyboard layout when `display_mode = "keyboard"`: `auto` (MX Keys Mini drawing if one is detected, otherwise the generic keyboard of the active Windows layout), `generic-us`, `generic-es-la`, `generic-es`, or `compact-us` (compact 75% US layout of the Logitech MX Keys Mini). |
+| `keyboard_layout` | `auto` | On-screen keyboard layout when `display_mode = "keyboard"`: `auto` (MX Keys Mini drawing if one is detected, otherwise the generic keyboard of the active Windows layout), `generic-us`, `generic-es-la`, `generic-es`, or `compact-us` (compact 75% US layout of the Logitech MX Keys Mini). The generic keyboards show lowercase letters, uppercase while Shift XOR Caps Lock is active; the MX drawing keeps its printed capitals. |
 | `keyboard_numpad` | `auto` | Numeric keypad on the generic keyboards: `auto` (appears on first keypad use), `show`, or `hide`. |
 | `keyboard_numpad_detected` | `false` | Set by KeyCast once a keypad key has been pressed, so `auto` keeps showing the keypad. |
 | `keyboard_auto_layout` | `""` | Last layout picked by `auto`; written by KeyCast, not meant to be edited. |
@@ -53,7 +53,11 @@ location is shown in *Settings → General*.
 | `keyboard_show_combo` | `true` | Show the latest key/chord label (e.g. `Ctrl+Shift+T`) in a banner above the on-screen keyboard. |
 | `keyboard_max_keys` | `1` | How many of the latest keys/chords that banner shows (`1`–`20`), oldest on the left, each fading on its own; those that do not fit the keyboard's width are left out. With more than one, `count_taps` and `coalesce_modifiers` apply as in `keys` mode. |
 | `keyboard_legends` | `real` | `real` (as printed: Mac + Windows), `windows`, or `mac`; also chosen with the icons at the top left of the keyboard. Generic keyboards offer only Windows and Mac (`real` shows the Windows legends). |
-| `keyboard_highlight` | `fill` | How a pressed key is shown: `fill` (the keycap lights in the theme accent) or `legend` (only its letters, symbols, or icons glow green, like the Caps Lock LED). Also in *Settings → Apariencia* and the tray menu. |
+| `keyboard_highlight` | `fill` | How a pressed key is shown: `fill` (the keycap lights in the theme accent) or `legend` (only what the press produced glows green, like the Caps Lock LED: the letter; the lower symbol, the upper one with Shift, or the AltGr one; `ç`/`Ç` by Shift and Caps Lock; the Windows half of the MX double modifiers; on the MX top row, the icon for the special function or the small `F1`–`F12`/`ins`/`del` label for the key itself). The symbol is fixed when the key goes down. Also in *Settings → Apariencia* and the tray menu. |
+| `keyboard_rgb` | `off` | Lighting around the keys of the on-screen keyboard: `off`, `static`, `breathing`, `wave` (travelling rainbow), or `reactive` (dark until a key is pressed; its surroundings light up, spread to the neighbors, and fade). Also in *Settings → Apariencia* and the tray menu. |
+| `keyboard_rgb_color` | `[176, 72, 255]` | RGB color of `static`, `breathing`, and `reactive`. |
+| `keyboard_rgb_speed` | `1.0` | Speed (`0.25`–`4.0`) of `breathing`, `wave`, and `reactive`; at `1.0` a pulse or wave takes 4 s and a press stays lit 0.6 s. |
+| `keyboard_rgb_brightness` | `0.7` | Brightness (`0.0`–`1.0`) of the lighting. |
 
 ## Geometry & animation — `[overlay]` (cont.)
 
