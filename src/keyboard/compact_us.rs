@@ -14,7 +14,8 @@
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::{
-    hidpp_key, vk, ArrowDir, KeyDef, KeyIcon, KeyStyle, KeyboardLayout, TextAlign, FN_KEY,
+    hidpp_key, vk, ArrowDir, KeyDef, KeyIcon, KeyStyle, KeyboardLayout, LayoutFamily, TextAlign,
+    FN_KEY,
 };
 
 pub const ID: &str = "compact-us";
@@ -37,9 +38,12 @@ const ARROW_BOT_Y: f32 = R5_Y + ARROW_H;
 pub static LAYOUT: KeyboardLayout = KeyboardLayout {
     id: ID,
     display_name: DISPLAY_NAME,
+    family: LayoutFamily::MxKeysMini,
     width_u: 15.0,
+    tkl_width_u: 15.0,
     height_u: R5_Y + R5_H,
     keys: KEYS,
+    numpad_start: None,
 };
 
 const fn fn_key(
@@ -57,6 +61,7 @@ const fn fn_key(
         primary,
         secondary,
         codes,
+        alt_gr: None,
         style: KeyStyle::FnRow { icon },
     }
 }
@@ -76,6 +81,7 @@ const fn dual_1u(
         primary,
         secondary: Some(secondary),
         codes,
+        alt_gr: None,
         style: KeyStyle::DualSymbol { dish: true },
     }
 }
@@ -95,6 +101,7 @@ const fn alpha_1u(
         primary,
         secondary: None,
         codes,
+        alt_gr: None,
         style: KeyStyle::Alpha { homing },
     }
 }
@@ -118,6 +125,7 @@ const fn word_key(
         primary,
         secondary: None,
         codes,
+        alt_gr: None,
         style: KeyStyle::Word { align, led_dot },
     }
 }
@@ -280,6 +288,7 @@ static KEYS: &[KeyDef] = &[
         primary: "\\",
         secondary: Some("|"),
         codes: &[vk(VK_OEM_5)],
+        alt_gr: None,
         style: KeyStyle::DualSymbol { dish: false },
     },
     // ── Row 3: Caps Lock + A..L + ; ' + Enter (1.75u + 11 × 1.0u + 2.25u) ───
@@ -395,6 +404,7 @@ static KEYS: &[KeyDef] = &[
         primary: "space",
         secondary: None,
         codes: &[vk(VK_SPACE)],
+        alt_gr: None,
         style: KeyStyle::Space,
     },
     word_key(
@@ -427,6 +437,7 @@ static KEYS: &[KeyDef] = &[
         secondary: None,
         // fn + arrow arrives as Home.
         codes: &[vk(VK_LEFT), vk(VK_HOME)],
+        alt_gr: None,
         style: KeyStyle::Arrow {
             dir: ArrowDir::Left,
         },
@@ -440,6 +451,7 @@ static KEYS: &[KeyDef] = &[
         secondary: None,
         // fn + arrow arrives as Prior.
         codes: &[vk(VK_UP), vk(VK_PRIOR)],
+        alt_gr: None,
         style: KeyStyle::Arrow { dir: ArrowDir::Up },
     },
     KeyDef {
@@ -451,6 +463,7 @@ static KEYS: &[KeyDef] = &[
         secondary: None,
         // fn + arrow arrives as Next.
         codes: &[vk(VK_DOWN), vk(VK_NEXT)],
+        alt_gr: None,
         style: KeyStyle::Arrow {
             dir: ArrowDir::Down,
         },
@@ -464,6 +477,7 @@ static KEYS: &[KeyDef] = &[
         secondary: None,
         // fn + arrow arrives as End.
         codes: &[vk(VK_RIGHT), vk(VK_END)],
+        alt_gr: None,
         style: KeyStyle::Arrow {
             dir: ArrowDir::Right,
         },

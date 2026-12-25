@@ -191,7 +191,12 @@ mode = "hotkeys"
         assert_eq!(cfg.overlay.style, "mechanical");
         assert_eq!(cfg.overlay.font_size, 36);
         assert_eq!(cfg.overlay.display_mode, DisplayMode::Keys);
-        assert_eq!(cfg.overlay.keyboard_layout, "compact-us");
+        assert_eq!(
+            cfg.overlay.keyboard_layout,
+            crate::keyboard::DEFAULT_LAYOUT_ID
+        );
+        assert_eq!(cfg.overlay.keyboard_numpad, NumpadMode::Auto);
+        assert!(!cfg.overlay.keyboard_numpad_detected);
         assert!((cfg.overlay.keyboard_scale - 1.0).abs() < f32::EPSILON);
         assert!(cfg.overlay.keyboard_show_combo);
     }

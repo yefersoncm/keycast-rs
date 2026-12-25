@@ -94,6 +94,7 @@ pub fn run(config: Config, telemetry: Telemetry) -> Result<()> {
                 let id = key_id(vk_code, 0);
                 let _ = test_proxy.send_event(RenderCommand::KeyDown {
                     key_id: id,
+                    phys: None,
                     text: label.to_string(),
                     timestamp: Instant::now(),
                     modifiers: Modifiers::default(),
@@ -237,6 +238,7 @@ fn to_command(
     }
 
     let id = key_id(event.vk_code, event.scan_code);
+    let phys = crate::keyboard::phys_id(event.scan_code, event.extended);
 
     if event.is_down {
         if !filter.allows(&event) {
@@ -249,6 +251,7 @@ fn to_command(
         log::trace!("key down -> overlay");
         Some(RenderCommand::KeyDown {
             key_id: id,
+            phys,
             text,
             timestamp: event.timestamp,
             modifiers: event.modifiers,
@@ -544,6 +547,7 @@ mod tests {
         let mic_down = HookEvent {
             vk_code: 0xFF,
             scan_code: 0x63,
+            extended: false,
             result_label: "Mic".into(),
             combo_label: "Mic".into(),
             produces_text: false,
@@ -562,6 +566,7 @@ mod tests {
         let a_up = HookEvent {
             vk_code: 0x41,
             scan_code: 0x1E,
+            extended: false,
             result_label: String::new(),
             combo_label: String::new(),
             produces_text: false,

@@ -52,6 +52,9 @@ static FN_LOCK: AtomicU8 = AtomicU8::new(0);
 /// Top-row keys (bit = column, 0 = esc) the keyboard reports held through
 /// HID++ diverted-button events.
 static HELD_TOP_ROW: AtomicU32 = AtomicU32::new(0);
+/// Whether the keyboard found is an MX Keys Mini: 0 = not known yet,
+/// 1 = it is, 2 = it isn't (another keyboard answered, or none for a while).
+static MX_KEYS_MINI: AtomicU8 = AtomicU8::new(0);
 /// Called when something the overlay shows changed, so it redraws at once.
 static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
@@ -93,6 +96,36 @@ fn publish_fn_lock(standard: Option<bool>) {
         log::debug!("Keyboard fn lock: F1-F12 standard {standard:?}");
         wake();
     }
+}
+
+/// Whether the Logitech keyboard found over HID++ is an MX Keys Mini:
+/// `Some(true)` it is, `Some(false)` another keyboard answered or no
+/// receiver / Bluetooth keyboard has been present for [`ABSENT_AFTER`],
+/// `None` not known yet. Unchanged while the keyboard sleeps.
+pub fn mx_keys_mini() -> Option<bool> {
+    match MX_KEYS_MINI.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+fn publish_mx_keys_mini(found: Option<bool>) {
+    let new = match found {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    if MX_KEYS_MINI.swap(new, Ordering::Relaxed) != new {
+        log::info!("MX Keys Mini over HID++: {found:?}");
+        wake();
+    }
+}
+
+/// Whether a HID++ device name (feature `0x0005`) is an MX Keys Mini, the
+/// Mac edition included.
+fn is_mx_keys_mini(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("mx keys mini")
 }
 
 fn publish_held_top_row(mask: u32) {
@@ -159,6 +192,9 @@ const RETRY: Duration = Duration::from_secs(3);
 const MAX_FAILURES: u32 = 10;
 /// Without any answer for this long, the battery is hidden.
 const FORGET_AFTER: Duration = Duration::from_secs(600);
+/// With no Logitech receiver or Bluetooth keyboard present this long, there
+/// is no MX Keys Mini.
+const ABSENT_AFTER: Duration = Duration::from_secs(20);
 /// Time allowed for one request's answer.
 const REPLY_TIMEOUT: Duration = Duration::from_millis(600);
 /// Time allowed for the keyboard itself: waking from sleep takes a while.
@@ -696,6 +732,8 @@ mod windows {
         if kind != Some(DEVICE_TYPE_KEYBOARD) {
             return Probe::Other;
         }
+        let name = device_name(dev, index, tn, timeout);
+        log::debug!("HID++ device {index}: name {name:?}");
         let battery =
             if let Some(b) = dev.feature_index_within(index, FEAT_UNIFIED_BATTERY, timeout) {
                 (b, BatteryFeature::Unified)
@@ -711,11 +749,38 @@ mod windows {
             change_host: dev.feature_index_within(index, FEAT_CHANGE_HOST, timeout),
             reprog: dev.feature_index_within(index, FEAT_REPROG_CONTROLS, timeout),
             fn_inversion: dev.feature_index_within(index, FEAT_FN_INVERSION, timeout),
+            mx_keys_mini: name.as_deref().is_some_and(is_mx_keys_mini),
         })
+    }
+
+    /// The marketing name (`"MX Keys Mini"`) through feature `0x0005` at
+    /// index `tn`: its length (function 0), then up to 16 characters per
+    /// `getDeviceName(offset)` (function 1).
+    fn device_name(dev: &Hidpp, index: u8, tn: u8, timeout: Duration) -> Option<String> {
+        let len = usize::from(
+            *dev.call_within(&request(index, tn, 0, &[]), timeout)?
+                .first()?,
+        );
+        let mut name = Vec::with_capacity(len);
+        while name.len() < len.min(64) {
+            let part = dev.call_within(&request(index, tn, 1, &[name.len() as u8]), timeout)?;
+            let take = (len - name.len()).min(part.len());
+            if take == 0 {
+                break;
+            }
+            name.extend_from_slice(&part[..take]);
+        }
+        Some(
+            String::from_utf8_lossy(&name)
+                .trim_end_matches('\0')
+                .to_owned(),
+        )
     }
 
     /// The keyboard found behind a receiver or over Bluetooth.
     struct Keyboard {
+        /// Whether its name says it is an MX Keys Mini.
+        mx_keys_mini: bool,
         /// HID++ device index.
         index: u8,
         /// Feature index of the battery feature, and which one it is.
@@ -755,13 +820,27 @@ mod windows {
         let mut last_seen: Option<Instant> = None;
         // HID++ index the keyboard had, tried first on the next search.
         let mut known: Option<u8> = None;
+        // Since when no Logitech receiver or Bluetooth keyboard is present at
+        // all (for "no MX Keys Mini"); `None` while one is.
+        let mut no_hidpp_since: Option<Instant> = None;
         loop {
             // Try each receiver / Bluetooth collection until one has a keyboard.
-            let found = open_hidpp()
+            let devices = open_hidpp();
+            if devices.is_empty() {
+                let since = *no_hidpp_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= ABSENT_AFTER {
+                    publish_mx_keys_mini(Some(false));
+                }
+            } else {
+                no_hidpp_since = None;
+            }
+            let found = devices
                 .into_iter()
                 .find_map(|dev| find_keyboard(&dev, known).map(|k| (dev, k)));
             let Some((dev, kb)) = found else {
                 // Asleep or away: keep showing the last state for a while.
+                // Whether it is an MX Keys Mini stays as it was: an asleep
+                // keyboard and a missing one look the same from here.
                 if last_seen.is_some_and(|t| t.elapsed() >= FORGET_AFTER) {
                     publish(None);
                     publish_channel(None);
@@ -773,6 +852,7 @@ mod windows {
             };
             let (index, batt, feature) = (kb.index, kb.battery, kb.feature);
             known = Some(index);
+            publish_mx_keys_mini(Some(kb.mx_keys_mini));
             log::info!(
                 "Keyboard battery: HID++ device {index}, feature {feature:?}, \
                  Easy-Switch {}",

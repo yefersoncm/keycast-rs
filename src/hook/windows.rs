@@ -19,13 +19,14 @@ use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL,
+    VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
     PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::events::{HookEvent, Modifiers};
@@ -39,21 +40,80 @@ static SENDER: OnceLock<Sender<HookEvent>> = OnceLock::new();
 // so the hook uninstalls and the thread exits cleanly. 0 = not yet running.
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
-// Caps Lock toggle state, tracked from the key events the hook sees. A thread
-// that never reads keyboard messages (the overlay) gets a stale answer from
-// GetKeyState, so the overlay reads this instead.
-static CAPS_ON: AtomicBool = AtomicBool::new(false);
-// Whether Caps Lock is physically held, so auto-repeat doesn't toggle again.
-static CAPS_HELD: AtomicBool = AtomicBool::new(false);
+/// A lock key's toggle state (Caps, Num or Scroll Lock), tracked from the key
+/// events the hook sees. A thread that never reads keyboard messages (the
+/// overlay) gets a stale answer from `GetKeyState`, so the overlay reads this
+/// instead.
+struct LockKey {
+    vk: u16,
+    on: AtomicBool,
+    /// Whether the key is physically held, so auto-repeat doesn't toggle again.
+    held: AtomicBool,
+    /// When the hook last saw an event of this key (ms since `clock_ms`
+    /// started), so a resync right after a toggle can't revert it before
+    /// Windows has applied it.
+    last_event_ms: AtomicU64,
+}
 
-// When the hook last saw a Caps Lock event (ms since `clock_ms` started), so a
-// resync right after a toggle can't revert it before Windows has applied it.
-static CAPS_LAST_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+impl LockKey {
+    const fn new(vk: u16) -> Self {
+        Self {
+            vk,
+            on: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            last_event_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn is_on(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    /// The live state from Windows. Only meaningful on a thread that hasn't
+    /// read keyboard messages (see [`resync_locks`]).
+    fn live(&self) -> bool {
+        // SAFETY: GetKeyState is always safe to call.
+        (unsafe { GetKeyState(i32::from(self.vk)) } & 0x0001) != 0
+    }
+
+    /// Update the tracked state for one key event.
+    fn track(&self, vk: u32, is_down: bool) {
+        if vk != u32::from(self.vk) {
+            return;
+        }
+        self.last_event_ms
+            .store(clock_ms().max(1), Ordering::Relaxed);
+        if is_down {
+            if !self.held.swap(true, Ordering::Relaxed) {
+                self.on.fetch_xor(true, Ordering::Relaxed);
+            }
+        } else {
+            self.held.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Adopt `live` unless the key was used too recently or is held.
+    fn resync(&self, live: bool, name: &str) {
+        let quiet = clock_ms().saturating_sub(self.last_event_ms.load(Ordering::Relaxed))
+            > LOCK_RESYNC_QUIET_MS;
+        if quiet
+            && !self.held.load(Ordering::Relaxed)
+            && self.on.swap(live, Ordering::Relaxed) != live
+        {
+            log::debug!("{name} state resynced to {live}");
+        }
+    }
+}
+
+static CAPS: LockKey = LockKey::new(VK_CAPITAL);
+static NUM: LockKey = LockKey::new(VK_NUMLOCK);
+static SCROLL: LockKey = LockKey::new(VK_SCROLL);
+
 // Whether a resync thread is running, so they never pile up.
-static CAPS_RESYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+static LOCK_RESYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Quiet period after a Caps Lock event during which a resync is skipped.
-const CAPS_RESYNC_QUIET_MS: u64 = 600;
+/// Quiet period after a lock key event during which a resync is skipped.
+const LOCK_RESYNC_QUIET_MS: u64 = 600;
 
 /// Monotonic milliseconds since the first call.
 fn clock_ms() -> u64 {
@@ -63,10 +123,21 @@ fn clock_ms() -> u64 {
 
 /// Current Caps Lock toggle state as seen by the hook.
 pub fn caps_lock_on() -> bool {
-    CAPS_ON.load(Ordering::Relaxed)
+    CAPS.is_on()
 }
 
-/// Correct the tracked Caps Lock state against Windows.
+/// Current Num Lock toggle state as seen by the hook.
+pub fn num_lock_on() -> bool {
+    NUM.is_on()
+}
+
+/// Current Scroll Lock toggle state as seen by the hook.
+pub fn scroll_lock_on() -> bool {
+    SCROLL.is_on()
+}
+
+/// Correct the tracked lock states (Caps, Num and Scroll Lock) against
+/// Windows.
 ///
 /// Tracking from hook events alone drifts when an event never reaches the
 /// hook: keys typed into an elevated window (UIPI), on the secure desktop
@@ -75,43 +146,138 @@ pub fn caps_lock_on() -> bool {
 /// there answers from their own stale input state. A short-lived thread
 /// without a message queue does read the live state, so this runs the query
 /// on one. Non-blocking; at most one resync runs at a time.
-pub fn resync_caps_lock() {
-    if CAPS_RESYNC_RUNNING.swap(true, Ordering::AcqRel) {
+pub fn resync_locks() {
+    if LOCK_RESYNC_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
     let spawned = std::thread::Builder::new()
-        .name("caps-resync".into())
+        .name("lock-resync".into())
         .spawn(|| {
-            // SAFETY: GetKeyState is always safe to call.
-            let on = unsafe { GetKeyState(VK_CAPITAL as i32) } & 0x0001 != 0;
-            let quiet = clock_ms().saturating_sub(CAPS_LAST_EVENT_MS.load(Ordering::Relaxed))
-                > CAPS_RESYNC_QUIET_MS;
-            if quiet
-                && !CAPS_HELD.load(Ordering::Relaxed)
-                && CAPS_ON.swap(on, Ordering::Relaxed) != on
-            {
-                log::debug!("Caps Lock state resynced to {on}");
+            for (lock, name) in [
+                (&CAPS, "Caps Lock"),
+                (&NUM, "Num Lock"),
+                (&SCROLL, "Scroll Lock"),
+            ] {
+                lock.resync(lock.live(), name);
             }
-            CAPS_RESYNC_RUNNING.store(false, Ordering::Release);
+            LOCK_RESYNC_RUNNING.store(false, Ordering::Release);
         });
     if spawned.is_err() {
-        CAPS_RESYNC_RUNNING.store(false, Ordering::Release);
+        LOCK_RESYNC_RUNNING.store(false, Ordering::Release);
     }
 }
 
-/// Update the tracked Caps Lock state for one key event.
-fn track_caps(vk: u32, is_down: bool) {
-    if vk != VK_CAPITAL as u32 {
-        return;
+/// Windows keyboard layout id (`0x0409` US, `0x080A` Latin American,
+/// `0x040A` Spanish…) of the foreground window, which is the layout the
+/// user is typing with.
+pub fn foreground_klid() -> u16 {
+    // SAFETY: plain queries; a null window gives thread 0, whose layout is
+    // the calling thread's.
+    let hkl = unsafe {
+        let hwnd = GetForegroundWindow();
+        let tid = if hwnd.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(hwnd, std::ptr::null_mut())
+        };
+        GetKeyboardLayout(tid)
+    } as usize as u32;
+    klid_of_hkl(hkl)
+}
+
+/// Layout id of a keyboard layout handle: its high word, or for the layouts
+/// whose handle carries a device id instead (`0xF0nn`, e.g. US-International)
+/// the layout that registry entry names, falling back to the language.
+fn klid_of_hkl(hkl: u32) -> u16 {
+    let (hi, lo) = ((hkl >> 16) as u16, hkl as u16);
+    if hi & 0xF000 != 0xF000 {
+        return hi;
     }
-    CAPS_LAST_EVENT_MS.store(clock_ms().max(1), Ordering::Relaxed);
-    if is_down {
-        if !CAPS_HELD.swap(true, Ordering::Relaxed) {
-            CAPS_ON.fetch_xor(true, Ordering::Relaxed);
+    static CACHE: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
+    let id = hi & 0x0FFF;
+    if let Ok(cache) = CACHE.lock() {
+        if let Some(&(_, klid)) = cache.iter().find(|(k, _)| *k == id) {
+            return klid;
         }
-    } else {
-        CAPS_HELD.store(false, Ordering::Relaxed);
     }
+    let klid = registry_klid_for_layout_id(id).unwrap_or(lo);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.push((id, klid));
+    }
+    klid
+}
+
+/// The low word of the registered layout (`HKLM\...\Keyboard Layouts\0002040A`)
+/// whose `Layout Id` value is `id`.
+fn registry_klid_for_layout_id(id: u16) -> Option<u16> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_READ, RRF_RT_REG_SZ,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let path = wide(r"SYSTEM\CurrentControlSet\Control\Keyboard Layouts");
+    let value = wide("Layout Id");
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: valid NUL-terminated strings and out-pointers; the key is
+    // closed below.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    for i in 0.. {
+        let mut name = [0u16; 16];
+        let mut name_len = name.len() as u32;
+        // SAFETY: `name` holds `name_len` u16s.
+        let rc = unsafe {
+            RegEnumKeyExW(
+                key,
+                i,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        let mut data = [0u16; 8];
+        let mut data_len = std::mem::size_of_val(&data) as u32;
+        // SAFETY: `name` is NUL-terminated by RegEnumKeyExW; `data` holds
+        // `data_len` bytes.
+        let rc = unsafe {
+            RegGetValueW(
+                key,
+                name.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut data_len,
+            )
+        };
+        if rc != 0 {
+            continue;
+        }
+        let text = String::from_utf16_lossy(&data[..(data_len as usize / 2).min(data.len())]);
+        if u16::from_str_radix(text.trim_end_matches('\0'), 16).ok() == Some(id) {
+            let klid = String::from_utf16_lossy(&name[..name_len as usize]);
+            found = u32::from_str_radix(&klid, 16).ok().map(|k| k as u16);
+            break;
+        }
+    }
+    // SAFETY: opened above.
+    unsafe { RegCloseKey(key) };
+    found
+}
+
+/// Update the tracked lock states for one key event.
+fn track_locks(vk: u32, is_down: bool) {
+    CAPS.track(vk, is_down);
+    NUM.track(vk, is_down);
+    SCROLL.track(vk, is_down);
 }
 
 /// Ask the hook thread to stop: posts WM_QUIT to its message queue, ending the
@@ -138,13 +304,11 @@ pub fn run(tx: Sender<HookEvent>) -> Result<()> {
 
     log::debug!("Installing WH_KEYBOARD_LL hook");
 
-    // Seed the tracked Caps Lock state. This thread hasn't read any keyboard
+    // Seed the tracked lock states. This thread hasn't read any keyboard
     // message yet, so GetKeyState reflects the current system state here.
-    // SAFETY: GetKeyState is always safe to call.
-    CAPS_ON.store(
-        unsafe { GetKeyState(VK_CAPITAL as i32) } & 0x0001 != 0,
-        Ordering::Relaxed,
-    );
+    for lock in [&CAPS, &NUM, &SCROLL] {
+        lock.on.store(lock.live(), Ordering::Relaxed);
+    }
 
     // SAFETY: SetWindowsHookExW with WH_KEYBOARD_LL accepts null hmod for global hooks
     // in the current process. The callback is a 'static fn so it lives forever.
@@ -217,14 +381,16 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let (caps_on, altgr) = if is_down {
             (
                 // Tracked state: GetKeyState on this thread can be stale.
-                CAPS_ON.load(Ordering::Relaxed),
+                CAPS.is_on(),
                 (GetKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0,
             )
         } else {
             (false, false)
         };
-        let event = build_hook_event(vk, scan, is_down, modifiers, caps_on, altgr);
-        track_caps(vk, is_down);
+        let extended = kb_struct.flags & LLKHF_EXTENDED != 0;
+        let mut event = build_hook_event(vk, scan, is_down, modifiers, caps_on, altgr);
+        event.extended = extended;
+        track_locks(vk, is_down);
 
         // Non-blocking send: if the receiver is full or gone, we drop the event.
         // Blocking here would stall the hook and Windows would kill us.
@@ -258,6 +424,7 @@ fn build_hook_event(
     HookEvent {
         vk_code: vk,
         scan_code: scan,
+        extended: false,
         result_label,
         combo_label,
         produces_text,
@@ -604,19 +771,29 @@ mod caps_tests {
     use super::*;
 
     #[test]
-    fn caps_toggles_once_per_press_ignoring_autorepeat() {
-        CAPS_ON.store(false, Ordering::Relaxed);
-        CAPS_HELD.store(false, Ordering::Relaxed);
+    fn locks_toggle_once_per_press_ignoring_autorepeat() {
+        for lock in [&CAPS, &NUM, &SCROLL] {
+            lock.on.store(false, Ordering::Relaxed);
+            lock.held.store(false, Ordering::Relaxed);
+        }
         let caps = VK_CAPITAL as u32;
-        track_caps(caps, true);
-        track_caps(caps, true); // auto-repeat
+        track_locks(caps, true);
+        track_locks(caps, true); // auto-repeat
         assert!(caps_lock_on());
-        track_caps(caps, false);
-        track_caps(0x41, true); // other keys don't toggle
+        track_locks(caps, false);
+        track_locks(0x41, true); // other keys don't toggle
         assert!(caps_lock_on());
-        track_caps(caps, true);
-        track_caps(caps, false);
+        track_locks(caps, true);
+        track_locks(caps, false);
         assert!(!caps_lock_on());
+
+        // Num and Scroll Lock toggle on their own keys only.
+        track_locks(VK_NUMLOCK as u32, true);
+        track_locks(VK_NUMLOCK as u32, false);
+        assert!(num_lock_on() && !scroll_lock_on() && !caps_lock_on());
+        track_locks(VK_SCROLL as u32, true);
+        track_locks(VK_SCROLL as u32, false);
+        assert!(num_lock_on() && scroll_lock_on());
     }
 }
 

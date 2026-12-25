@@ -13,9 +13,11 @@ and lack proper privacy filtering for screen recordings.
 
 🚧 **Active development.** Hitos 1–10 complete (through polish, distribution, CI /
 release automation, and special-key precision), plus a full **on-screen keyboard
-mode** modeled after the Logitech MX Keys Mini with simultaneous held-key
-lighting, selectable legends, and live Logitech HID++ 2.0 integration (battery,
-Easy-Switch channel, fn lock, and diverted top-row keys). A system-wide keyboard
+mode** with simultaneous held-key lighting and selectable legends. It draws the
+Logitech MX Keys Mini (with live Logitech HID++ 2.0 integration: battery,
+Easy-Switch channel, fn lock, and diverted top-row keys) or, for any other
+keyboard, a generic Windows keyboard (English US, Spanish Latin America, or
+Spanish Spain), chosen automatically by default. A system-wide keyboard
 hook feeds a transparent, click-through overlay that shows the keys you press as
 either fading keycaps or a live on-screen keyboard, positionable anywhere across
 multiple monitors, with seven visual styles, Smart per-app privacy, optional
@@ -58,11 +60,14 @@ KeyCast-rs supports two display modes:
   <em>Loose keycaps mode: individual keystrokes followed by <code>Ctrl+Shift+T</code>.</em>
 </p>
 
-- **On-screen keyboard** ("Teclado", `display_mode = "keyboard"`): a faithful
-  drawing of a Logitech **MX Keys Mini** (US English, compact 75% layout,
-  `keyboard_layout = "compact-us"`) where every held key lights up at the same
-  time, with a banner above it showing the last key or chord (e.g.
-  `Ctrl+Shift+T`). Released keys fade out in ~120 ms.
+- **On-screen keyboard** ("Teclado", `display_mode = "keyboard"`): a drawing of
+  a keyboard where every held key lights up at the same time, with a banner
+  above it showing the last key or chord (e.g. `Ctrl+Shift+T`). Released keys
+  fade out in ~120 ms. By default (`keyboard_layout = "auto"`) it draws a
+  faithful Logitech **MX Keys Mini** (US English, compact 75% layout,
+  `compact-us`) when KeyCast finds one, and otherwise a **generic Windows
+  keyboard** (English US, Spanish Latin America, or Spanish Spain). See
+  [Keyboard mode](#keyboard-mode).
 
 <p align="center">
   <img src="docs/images/keyboard-mode.png" width="680" alt="On-screen keyboard mode with Ctrl, Shift and T lit" /><br />
@@ -87,7 +92,69 @@ sync whichever way the mode was changed:
   <em>System tray menu with quick toggles for visibility and display mode.</em>
 </p>
 
-### Keyboard mode (Logitech MX Keys Mini)
+### Keyboard mode
+
+Keyboard mode can draw two kinds of keyboard, selected with `keyboard_layout`
+(*Settings → Apariencia → Distribución*):
+
+| `keyboard_layout` | Drawing |
+|-------------------|---------|
+| `auto` (default) | The MX Keys Mini drawing if KeyCast finds an MX Keys Mini, otherwise the generic keyboard that matches your active Windows keyboard layout (see below). |
+| `generic-us` | Generic English US (ANSI) keyboard. |
+| `generic-es-la` | Generic Spanish Latin America (ISO) keyboard. |
+| `generic-es` | Generic Spanish Spain (ISO) keyboard. |
+| `compact-us` | Compact 75% US drawing of the Logitech MX Keys Mini. |
+
+The settings window labels these options "Automático (…)", "Inglés (EE. UU.)",
+"Español (Latinoamérica)", "Español (España)", and "Compacto 75% US (tipo MX Keys
+Mini)". Any layout can be fixed there instead of using the automatic choice.
+
+#### Generic keyboards
+
+The three generic layouts are tenkeyless (TKL) keyboards: an F-row, the Print
+Screen / Scroll Lock / Pause keys, the Insert / Home / PgUp / Delete / End / PgDn
+cluster, and the arrows. Legends are in the language of the layout (for example
+`Bloq Mayús`, `Re Pág`, and `Alt Gr` on the Spanish ones), the AltGr character is
+printed at the bottom right of the keys that have one (`@`, `€`, `¬`, …), and the
+Spanish layouts have the L-shaped ISO Enter.
+
+- **Keys light by physical position** (scan code), so the right key lights
+  whatever language Windows is typing in. Numpad keys are told apart from the
+  navigation keys (with Num Lock off), and the keypad Enter from the main Enter.
+  The extra `Ctrl` that Windows sends with AltGr lights nothing.
+- **Numeric keypad**: it appears on the right the first time a keypad digit,
+  operator, or keypad Enter is pressed, and KeyCast remembers it
+  (`keyboard_numpad_detected`). In *Settings → Apariencia* you can set it to
+  **Auto**, **Show**, or **Hide** (`keyboard_numpad = "auto" | "show" | "hide"`).
+- **LEDs**: Caps Lock, Num Lock, and Scroll Lock LEDs follow the real lock state.
+- **Legends**: generic keyboards show no Logitech wordmark and no `fn` key, and
+  the legends selector on the top bar offers only **Windows** and **Mac** (the
+  "as printed" option is the Windows one). With Mac legends, `Ctrl` reads as
+  control, `Win` as command, and `Alt` / `AltGr` as option. The battery icon
+  still appears if a Logitech keyboard reports one.
+- **Size changes**: when the keyboard changes size (the keypad is shown, or
+  another layout is chosen) it keeps its top-left corner, or stays centered in
+  its screen-grid cell.
+
+#### Automatic layout choice
+
+With `keyboard_layout = "auto"`, KeyCast uses the **MX Keys Mini** drawing when it
+finds an MX Keys Mini over HID++ (Logi Bolt receiver; Bluetooth is implemented
+but not yet tested). The detection is remembered across restarts and survives the
+keyboard going to sleep. If you stop using the MX Keys Mini while its receiver
+stays plugged in (for a mouse, say), pick a generic layout in Settings.
+
+Otherwise it picks the generic keyboard of the active Windows keyboard layout of
+the foreground window: Spanish (Spain) layouts → Spain; any other Spanish layout →
+Latin America; everything else → US. It follows Windows layout changes (for
+example `Win+Space`) within about a second. The last automatic choice is stored in
+`keyboard_auto_layout` (written by KeyCast; you don't need to edit it).
+
+### Keyboard mode: Logitech MX Keys Mini
+
+The sections below describe the MX Keys Mini drawing: its top bar, HID++ features,
+and the `fn` key. Moving, resizing, minimizing, and closing also apply to the
+generic keyboards.
 
 #### Top bar and legends
 
@@ -209,6 +276,10 @@ same as **Salir** in the tray menu.
 - ✅ On-screen keyboard mode: faithful Logitech MX Keys Mini layout with
   simultaneous held-key lighting, combo banner, SVG top-row icons, selectable
   legends, Caps Lock LED, drag/resize/minimize, and close
+- ✅ Generic on-screen keyboards (English US, Spanish Latin America, Spanish Spain)
+  with physical-position lighting, an on-demand numeric keypad, Caps / Num /
+  Scroll Lock LEDs, and an automatic layout choice (MX Keys Mini detected over
+  HID++, otherwise the active Windows keyboard layout)
 - ✅ Keyboard battery percentage (on click) and Easy-Switch channel LEDs read
   directly over Logitech HID++ 2.0
 - ✅ `fn` key deduction, `fn` lock indicator + banner, and HID++ diverted
@@ -391,10 +462,13 @@ location is shown in *Settings → General*.
 | `coalesce_modifiers` | `false` | When true, a press into a chord-in-progress replaces the existing keycap instead of stacking (Ctrl → Shift → S shows as one growing chip). |
 | `keep_until_pushed` | `false` | When true, keycaps never fade — they stay until `max_keys` pushes them off. Pair with `max_keys = 1` for a "last key only" demo mode. |
 | `display_mode` | `keys` | `keys` renders traditional loose keycaps; `keyboard` renders a full live on-screen keyboard that highlights held keys simultaneously (with a ~120 ms release fade). |
-| `keyboard_layout` | `compact-us` | On-screen keyboard layout when `display_mode = "keyboard"` (`compact-us` = compact 75% US layout of the Logitech MX Keys Mini). |
+| `keyboard_layout` | `auto` | On-screen keyboard layout when `display_mode = "keyboard"`: `auto` (MX Keys Mini drawing if one is detected, otherwise the generic keyboard of the active Windows layout), `generic-us`, `generic-es-la`, `generic-es`, or `compact-us` (compact 75% US layout of the Logitech MX Keys Mini). |
+| `keyboard_numpad` | `auto` | Numeric keypad on the generic keyboards: `auto` (appears on first keypad use), `show`, or `hide`. |
+| `keyboard_numpad_detected` | `false` | Set by KeyCast once a keypad key has been pressed, so `auto` keeps showing the keypad. |
+| `keyboard_auto_layout` | `""` | Last layout picked by `auto`; written by KeyCast, not meant to be edited. |
 | `keyboard_scale` | `1.0` | Scale factor (`0.5`–`4.0`, saved with two decimals) for the on-screen keyboard canvas; also changed by resizing from the bottom-right corner. |
 | `keyboard_show_combo` | `true` | Show the latest key/chord label (e.g. `Ctrl+Shift+T`) in a banner above the on-screen keyboard. |
-| `keyboard_legends` | `real` | `real` (as printed: Mac + Windows), `windows`, or `mac`; also chosen with the icons at the top left of the keyboard. |
+| `keyboard_legends` | `real` | `real` (as printed: Mac + Windows), `windows`, or `mac`; also chosen with the icons at the top left of the keyboard. Generic keyboards offer only Windows and Mac (`real` shows the Windows legends). |
 
 ### Geometry & animation — `[overlay]` (cont.)
 
@@ -614,6 +688,11 @@ Each hito (milestone) leaves the project in a runnable state.
   - [x] `fn` key deduction from `fn`+arrows, `Insert`, and `fn` lock state
   - [x] Free drag across monitors and bottom-right corner resize (`0.5×`–`4×`)
     with hover glow
+  - [x] Generic keyboards — English US, Spanish Latin America, and Spanish Spain
+    TKL layouts lit by scan code, numeric keypad on first use
+    (`keyboard_numpad`), Caps / Num / Scroll Lock LEDs, and `keyboard_layout =
+    "auto"` (MX Keys Mini detected over HID++, otherwise the active Windows
+    layout)
 
 ## License
 

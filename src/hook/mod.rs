@@ -41,12 +41,53 @@ pub fn caps_lock_on() -> bool {
     }
 }
 
-/// Correct the tracked Caps Lock state against Windows (non-blocking). Call
-/// periodically; see the Windows implementation for why it is needed.
-pub fn resync_caps_lock() {
+/// Num Lock toggle state as tracked by the hook (false if not running).
+pub fn num_lock_on() -> bool {
     #[cfg(target_os = "windows")]
     {
-        windows::resync_caps_lock();
+        windows::num_lock_on()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Scroll Lock toggle state as tracked by the hook (false if not running).
+pub fn scroll_lock_on() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::scroll_lock_on()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Correct the tracked Caps, Num and Scroll Lock states against Windows
+/// (non-blocking). Call periodically; see the Windows implementation for why
+/// it is needed.
+pub fn resync_locks() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::resync_locks();
+    }
+}
+
+/// Windows keyboard layout id of the foreground window (`0x0409` US,
+/// `0x080A` Latin American, `0x040A` Spanish…); `0x0409` if unknown.
+pub fn foreground_klid() -> u16 {
+    #[cfg(target_os = "windows")]
+    {
+        windows::foreground_klid()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        0x0409
     }
 }
 

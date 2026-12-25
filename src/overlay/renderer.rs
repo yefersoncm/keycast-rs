@@ -29,9 +29,9 @@ use crate::config::KeyLegends;
 use crate::config::{sanitize_keyboard_scale, Anchor, OverlayConfig, ThemeConfig};
 use crate::keyboard::KeyboardLayout;
 use crate::overlay::keyboard_renderer::{
-    build_base_pixmap, cache_layout_glyphs, paint_caps_led, paint_combo_banner, paint_edit_plate,
-    paint_lit_key, paint_resize_glow, ComboBanner, KeyboardCache, KeyboardCacheKey,
-    KeyboardMetrics, LitKey, ScaledGlyphCache,
+    build_base_pixmap, cache_layout_glyphs, paint_combo_banner, paint_edit_plate, paint_lit_key,
+    paint_lock_leds, paint_resize_glow, ComboBanner, KeyboardCache, KeyboardCacheKey,
+    KeyboardMetrics, LitKey, LockLeds, ScaledGlyphCache,
 };
 use crate::overlay::styles::{self, KeycapCtx, Style};
 
@@ -373,11 +373,12 @@ impl Renderer {
     pub fn render_keyboard(
         &mut self,
         layout: &'static KeyboardLayout,
+        numpad: bool,
         raw_scale: f32,
         show_combo: bool,
         theme: &ThemeConfig,
         lit_keys: &[LitKey],
-        caps_on: bool,
+        locks: LockLeds,
         legends: KeyLegends,
         battery: Option<BatteryStatus>,
         channel: Option<u8>,
@@ -398,6 +399,7 @@ impl Renderer {
             canvas_w,
             canvas_h,
             layout_id: layout.id,
+            numpad,
             scale_bits: scale.to_bits(),
             theme: theme.clone(),
             show_combo,
@@ -415,7 +417,7 @@ impl Renderer {
             .unwrap_or(true);
 
         if needs_rebuild {
-            let metrics = KeyboardMetrics::new(layout, scale, show_combo);
+            let metrics = KeyboardMetrics::new(layout, numpad, scale, show_combo);
             cache_layout_glyphs(&mut self.kb_glyphs, &self.font, layout, &metrics, legends);
             if let Some(base) = build_base_pixmap(
                 canvas_w,
@@ -455,7 +457,7 @@ impl Renderer {
             if lit.intensity <= 0.0 {
                 continue;
             }
-            if let Some(key_def) = layout.keys.get(lit.index) {
+            if let Some(key_def) = layout.visible_keys(metrics.numpad).get(lit.index) {
                 paint_lit_key(
                     &mut self.pixmap,
                     &self.kb_glyphs,
@@ -468,9 +470,7 @@ impl Renderer {
             }
         }
 
-        if caps_on {
-            paint_caps_led(&mut self.pixmap, &metrics, layout);
-        }
+        paint_lock_leds(&mut self.pixmap, &metrics, layout, locks);
 
         // Resize affordance: only while the mouse is over the corner.
         if grip_hot {
@@ -544,7 +544,7 @@ pub(super) fn rgba_with_opacity(rgba: [u8; 4], opacity: f32) -> Color {
     Color::from_rgba8(rgba[0], rgba[1], rgba[2], a)
 }
 
-fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(super) fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
@@ -985,8 +985,8 @@ mod tests {
     fn render_keyboard_sample() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-        let layout = crate::keyboard::default_layout();
-        let metrics = KeyboardMetrics::new(layout, 1.0, true);
+        let layout = crate::keyboard::mx_keys_mini();
+        let metrics = KeyboardMetrics::new(layout, false, 1.0, true);
         let mut renderer = Renderer::new(metrics.canvas_w, metrics.canvas_h, 32).expect("renderer");
         let theme = ThemeConfig::default();
 
@@ -1025,11 +1025,12 @@ mod tests {
 
         let pixmap = renderer.render_keyboard(
             layout,
+            false,
             1.0,
             true,
             &theme,
             &lit,
-            false,
+            LockLeds::default(),
             KeyLegends::Real,
             None,
             None,
@@ -1062,8 +1063,8 @@ mod tests {
         use std::time::{Duration, Instant};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-        let layout = crate::keyboard::default_layout();
-        let metrics = KeyboardMetrics::new(layout, 1.0, true);
+        let layout = crate::keyboard::mx_keys_mini();
+        let metrics = KeyboardMetrics::new(layout, false, 1.0, true);
         let mut renderer = Renderer::new(metrics.canvas_w, metrics.canvas_h, 32).expect("renderer");
         let mut theme = ThemeConfig::default();
 
@@ -1103,11 +1104,12 @@ mod tests {
         // Warm up the base cache on frame 0 so we measure steady-state frame rendering.
         let _ = renderer.render_keyboard(
             layout,
+            false,
             1.0,
             true,
             &theme,
             &lit,
-            false,
+            LockLeds::default(),
             KeyLegends::Real,
             None,
             None,
@@ -1137,11 +1139,12 @@ mod tests {
             ];
             let _ = renderer.render_keyboard(
                 layout,
+                false,
                 1.0,
                 true,
                 &theme,
                 &frame_lit,
-                false,
+                LockLeds::default(),
                 KeyLegends::Real,
                 None,
                 None,
@@ -1176,11 +1179,12 @@ mod tests {
         theme.text = [255, 220, 180, 255];
         let _ = renderer.render_keyboard(
             layout,
+            false,
             1.0,
             true,
             &theme,
             &lit,
-            false,
+            LockLeds::default(),
             KeyLegends::Real,
             None,
             None,

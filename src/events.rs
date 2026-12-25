@@ -25,6 +25,11 @@ pub struct HookEvent {
     /// `VK 0xFF` placeholder (laptop hardware-feature keys like mic-mute).
     pub scan_code: u32,
 
+    /// Whether the scan code is an extended (`E0`-prefixed) one: tells the
+    /// navigation keys from their keypad twins and the keypad Enter from the
+    /// main one (`LLKHF_EXTENDED`).
+    pub extended: bool,
+
     /// Label in "result" mode: the character the keys produced, with Shift/AltGr
     /// absorbed (e.g. `~`, `A`, `!`); plain shortcuts stay as combos (`Ctrl+C`).
     pub result_label: String,
@@ -96,8 +101,11 @@ pub enum RenderCommand {
     /// (and keeps `VK 0xFF` hardware keys distinct by scan code).
     /// `modifiers` carries the state at press time so the overlay can decide
     /// whether to coalesce this press with a chord-in-progress.
+    /// `phys` names the key by its scan code (see
+    /// [`crate::keyboard::phys_id`]), for the on-screen keyboard.
     KeyDown {
         key_id: KeyId,
+        phys: Option<KeyId>,
         text: String,
         timestamp: Instant,
         modifiers: Modifiers,

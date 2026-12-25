@@ -72,6 +72,7 @@ fn run(tx: Sender<HookEvent>) -> anyhow::Result<()> {
         let make = |is_down| HookEvent {
             vk_code: VK_BRIGHTNESS,
             scan_code: 0,
+            extended: false,
             result_label: label.clone(),
             combo_label: label.clone(),
             produces_text: false,

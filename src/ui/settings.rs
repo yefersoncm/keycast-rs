@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::config::{
-    Anchor, Config, DisplayMode, KeyLegends, LabelMode, OverlayConfig, KEYBOARD_SCALE_MAX,
-    KEYBOARD_SCALE_MIN,
+    Anchor, Config, DisplayMode, KeyLegends, LabelMode, NumpadMode, OverlayConfig,
+    KEYBOARD_SCALE_MAX, KEYBOARD_SCALE_MIN,
 };
 use crate::filter::{AppRule, FilterMode, SmartAction};
 use crate::monitors::{self, Monitor};
@@ -695,10 +695,25 @@ impl SettingsApp {
         ui.add_space(6.0);
 
         if self.config.overlay.display_mode == DisplayMode::Keyboard {
-            let current_layout = crate::keyboard::resolve(&self.config.overlay.keyboard_layout);
+            let shown = crate::keyboard::resolve_config(&self.config.overlay);
+            let auto_text = format!("Automático ({})", shown.display_name);
+            let selected = if self.config.overlay.keyboard_layout == crate::keyboard::AUTO_ID {
+                auto_text.clone()
+            } else {
+                shown.display_name.to_string()
+            };
             egui::ComboBox::from_label("Distribución")
-                .selected_text(current_layout.display_name)
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.config.overlay.keyboard_layout,
+                        crate::keyboard::AUTO_ID.to_string(),
+                        auto_text,
+                    )
+                    .on_hover_text(
+                        "El MX Keys Mini si KeyCast lo encuentra; si no, el teclado \
+                         del idioma de Windows que estés usando",
+                    );
                     for layout in crate::keyboard::available() {
                         ui.selectable_value(
                             &mut self.config.overlay.keyboard_layout,
@@ -707,6 +722,23 @@ impl SettingsApp {
                         );
                     }
                 });
+            if crate::keyboard::resolve_config(&self.config.overlay).has_numpad() {
+                ui.horizontal(|ui| {
+                    ui.label("Teclado numérico:");
+                    let detected = if self.config.overlay.keyboard_numpad_detected {
+                        "Automático (detectado)"
+                    } else {
+                        "Automático (al usarlo)"
+                    };
+                    for (value, text) in [
+                        (NumpadMode::Auto, detected),
+                        (NumpadMode::Show, "Mostrar"),
+                        (NumpadMode::Hide, "Ocultar"),
+                    ] {
+                        ui.radio_value(&mut self.config.overlay.keyboard_numpad, value, text);
+                    }
+                });
+            }
 
             ui.add(
                 egui::Slider::new(
@@ -1088,6 +1120,10 @@ fn save_config_preserving_position(
     let mut staged = config.clone();
     if let Some(disk) = read_config_from(path)? {
         merge_disk_position(&mut staged.overlay, &disk.overlay, position_edits);
+        // What the overlay learns by itself (the keyboard "auto" stands for,
+        // whether a keypad was used) is never edited here: keep the disk's.
+        staged.overlay.keyboard_auto_layout = disk.overlay.keyboard_auto_layout.clone();
+        staged.overlay.keyboard_numpad_detected = disk.overlay.keyboard_numpad_detected;
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

@@ -4,6 +4,42 @@ All notable changes to KeyCast are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Generic on-screen keyboards** in keyboard mode: English US (ANSI,
+  `generic-us`), Spanish Latin America (ISO, `generic-es-la`), and Spanish Spain
+  (ISO, `generic-es`). Each is a TKL layout with legends in its language, the
+  AltGr character printed on the keys that have one, and an L-shaped ISO Enter on
+  the Spanish ones. They show no Logitech wordmark and no `fn` key, and their
+  legends selector offers only Windows and Mac.
+- **Numeric keypad** on the generic keyboards: it appears the first time a keypad
+  digit, operator, or keypad Enter is pressed and is remembered
+  (`keyboard_numpad_detected`). New `keyboard_numpad = "auto" | "show" | "hide"`
+  setting in *Settings → Apariencia*.
+- **Num Lock and Scroll Lock LEDs** (alongside Caps Lock) on the generic keyboards.
+- **Automatic layout**: `keyboard_layout = "auto"` uses the MX Keys Mini drawing
+  when an MX Keys Mini is found over HID++ (Logi Bolt receiver; Bluetooth is
+  implemented but not yet tested; the detection is remembered across restarts
+  and while the keyboard sleeps), otherwise the generic keyboard of the
+  active Windows keyboard layout, following layout changes within about a second.
+  The last choice is stored in `keyboard_auto_layout`.
+
+### Changed
+
+- `keyboard_layout` now defaults to `auto` (it was `compact-us`); every layout can
+  still be fixed in *Settings → Apariencia → Distribución*.
+- On the generic keyboards, character keys light by their physical position
+  (scan code), so the right key lights whatever language Windows is typing in;
+  numpad keys are told apart from the navigation keys and the keypad Enter from
+  the main Enter.
+
+### Fixed
+
+- The extra `Ctrl` that Windows sends with AltGr (and the `Shift` it fakes
+  around keypad keys) no longer lights a key in keyboard mode.
+
 ## [0.3.0] - 2026-06-14
 
 ### Added — special / multimedia key precision (Hito 10)

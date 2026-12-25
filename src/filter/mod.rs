@@ -458,6 +458,7 @@ mod tests {
         HookEvent {
             vk_code,
             scan_code: 0,
+            extended: false,
             result_label: String::new(),
             combo_label: String::new(),
             produces_text: false,

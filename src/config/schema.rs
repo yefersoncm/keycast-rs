@@ -58,6 +58,20 @@ impl KeyLegends {
     pub const ALL: [KeyLegends; 3] = [KeyLegends::Windows, KeyLegends::Mac, KeyLegends::Real];
 }
 
+/// Whether a generic on-screen keyboard shows its numeric keypad.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NumpadMode {
+    /// Shown once a numeric keypad key has been pressed (remembered in
+    /// `keyboard_numpad_detected`).
+    #[default]
+    Auto,
+    /// Always shown.
+    Show,
+    /// Never shown.
+    Hide,
+}
+
 /// Overlay appearance and positioning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -150,9 +164,24 @@ pub struct OverlayConfig {
     /// (`"keyboard"`). Defaults to `"keys"` to preserve existing behavior.
     pub display_mode: DisplayMode,
 
-    /// Keyboard layout identifier used when `display_mode = "keyboard"`
-    /// (e.g. `"compact-us"`).
+    /// Keyboard layout identifier used when `display_mode = "keyboard"`:
+    /// `"auto"` (the MX Keys Mini when one is found over HID++, otherwise the
+    /// generic keyboard of the active Windows layout), `"generic-us"`,
+    /// `"generic-es-la"`, `"generic-es"` or `"compact-us"` (MX Keys Mini).
     pub keyboard_layout: String,
+
+    /// The layout `"auto"` last resolved to, kept so the keyboard keeps its
+    /// shape at start-up until the keyboard is detected again. Written by
+    /// KeyCast; empty until the first resolution.
+    pub keyboard_auto_layout: String,
+
+    /// Numeric keypad of the generic keyboards: `"auto"` (shown once one has
+    /// been used), `"show"` or `"hide"`.
+    pub keyboard_numpad: NumpadMode,
+
+    /// Whether a numeric keypad key has been pressed (written by KeyCast; with
+    /// `keyboard_numpad = "auto"` the keypad is shown from then on).
+    pub keyboard_numpad_detected: bool,
 
     /// Scale multiplier (`0.5`–`4.0`) applied to the on-screen keyboard.
     /// Saved with two decimals (`1.53`, not `1.5299999713897705`).
@@ -196,6 +225,9 @@ impl Default for OverlayConfig {
             keep_until_pushed: false,
             display_mode: DisplayMode::Keys,
             keyboard_layout: DEFAULT_LAYOUT_ID.into(),
+            keyboard_auto_layout: String::new(),
+            keyboard_numpad: NumpadMode::Auto,
+            keyboard_numpad_detected: false,
             keyboard_scale: 1.0,
             keyboard_show_combo: true,
             keyboard_legends: KeyLegends::Real,

@@ -45,7 +45,7 @@ use crate::monitors;
 use crate::telemetry::Telemetry;
 use crate::ui::tray::Tray;
 
-use keyboard_renderer::{ComboBanner, KeyboardMetrics, LitKey};
+use keyboard_renderer::{ComboBanner, KeyboardMetrics, LitKey, LockLeds};
 use renderer::{DrawItem, Renderer};
 use window::LayeredWindow;
 
@@ -62,12 +62,40 @@ pub fn canvas_size_for(config: &OverlayConfig) -> (u32, u32) {
     match config.display_mode {
         DisplayMode::Keys => (KEYS_CANVAS_W, KEYS_CANVAS_H),
         DisplayMode::Keyboard => {
-            let layout = crate::keyboard::resolve(&config.keyboard_layout);
-            let metrics =
-                KeyboardMetrics::new(layout, config.keyboard_scale, config.keyboard_show_combo);
+            let (layout, numpad) = keyboard_view(config);
+            let metrics = KeyboardMetrics::new(
+                layout,
+                numpad,
+                config.keyboard_scale,
+                config.keyboard_show_combo,
+            );
             (metrics.canvas_w, metrics.canvas_h)
         }
     }
+}
+
+/// Save something the overlay learned by itself (which keyboard `"auto"` is,
+/// that a keypad was used) into `config.toml`, leaving the rest of the file as
+/// it is on disk. Tests never write the real config file.
+fn save_learned_setting(what: &str, apply: impl FnOnce(&mut OverlayConfig)) {
+    if cfg!(test) {
+        return;
+    }
+    match crate::config::Config::load_or_default() {
+        Ok(mut cfg) => {
+            apply(&mut cfg.overlay);
+            if let Err(e) = cfg.save() {
+                log::error!("Failed to save {what}: {e}");
+            }
+        }
+        Err(e) => log::error!("Failed to load config to save {what}: {e}"),
+    }
+}
+
+/// The keyboard `config` draws and whether its numeric keypad shows.
+fn keyboard_view(config: &OverlayConfig) -> (&'static crate::keyboard::KeyboardLayout, bool) {
+    let layout = crate::keyboard::resolve_config(config);
+    (layout, crate::keyboard::numpad_shown(config, layout))
 }
 
 /// A new press of the same key within this window of its release counts as a
@@ -182,8 +210,14 @@ struct OverlayApp {
     kb_combo: Option<KbCombo>,
     /// Caps Lock toggle state, mirrored by the keyboard's Caps Lock LED.
     caps_on: bool,
-    /// When the Caps Lock state was last resynced against Windows.
+    /// Num Lock and Scroll Lock toggle states, for the generic keyboards' LEDs.
+    num_on: bool,
+    scroll_on: bool,
+    /// When the lock states were last resynced against Windows (and the
+    /// automatic keyboard layout checked).
     last_caps_resync: Instant,
+    /// MX Keys Mini detection last seen from the HID++ reader.
+    mx_seen: Option<bool>,
     /// Keyboard battery shown on the top bar (`None` = unknown, not drawn).
     battery: Option<crate::battery::BatteryStatus>,
     /// Easy-Switch channel lit on F1-F3 (`None` = unknown).
@@ -280,6 +314,16 @@ impl OverlayApp {
         label_opts: Arc<LabelOptions>,
         telemetry: Telemetry,
     ) -> Self {
+        let mut config = config;
+        // Size the window for the keyboard "auto" stands for from the start.
+        if config.keyboard_layout == crate::keyboard::AUTO_ID {
+            let mx = crate::battery::mx_keys_mini()
+                .unwrap_or(config.keyboard_auto_layout == crate::keyboard::mx_keys_mini().id);
+            config.keyboard_auto_layout =
+                crate::keyboard::auto_layout(mx, crate::hook::foreground_klid())
+                    .id
+                    .to_string();
+        }
         let (canvas_w, canvas_h) = canvas_size_for(&config);
         Self {
             anchor: config.anchor,
@@ -293,7 +337,10 @@ impl OverlayApp {
             kb_keys: HashMap::new(),
             kb_combo: None,
             caps_on: false,
+            num_on: false,
+            scroll_on: false,
             last_caps_resync: Instant::now(),
+            mx_seen: None,
             battery: None,
             channel: None,
             fn_lock: None,
@@ -589,17 +636,19 @@ impl OverlayApp {
     fn apply_config(&mut self, new: OverlayConfig) {
         log::info!("Applying live config change");
         let old_mode = self.config.display_mode;
-        let old_layout = self.config.keyboard_layout.clone();
+        let old_view = keyboard_view(&self.config);
+        let old_view = (old_view.0.id, old_view.1);
         let old_font = self.config.font_size;
         let old_click_through = self.effective_click_through();
         let old_size = (self.canvas_w, self.canvas_h);
 
         self.config = new;
+        let new_view = keyboard_view(&self.config);
         let (new_w, new_h) = canvas_size_for(&self.config);
         self.canvas_w = new_w;
         self.canvas_h = new_h;
 
-        if self.config.display_mode != old_mode || self.config.keyboard_layout != old_layout {
+        if self.config.display_mode != old_mode || (new_view.0.id, new_view.1) != old_view {
             self.clear_active_keys();
             self.last_empty = false;
         }
@@ -654,6 +703,8 @@ impl OverlayApp {
             self.set_click_through(new_click_through);
         }
 
+        // "auto" chosen in Settings: show the keyboard it stands for at once.
+        self.refresh_auto_layout();
         self.request_redraw();
     }
 
@@ -801,9 +852,16 @@ impl OverlayApp {
     }
 
     /// Handle a key press, returning `true` if visible state changed.
-    fn press(&mut self, key_id: KeyId, text: String, born: Instant, mods: Modifiers) -> bool {
+    fn press(
+        &mut self,
+        key_id: KeyId,
+        phys: Option<KeyId>,
+        text: String,
+        born: Instant,
+        mods: Modifiers,
+    ) -> bool {
         if self.config.display_mode == DisplayMode::Keyboard {
-            return self.press_keyboard(key_id, text, born);
+            return self.press_keyboard(key_id, phys, text, born);
         }
 
         // Already held? It's auto-repeat — ignore.
@@ -869,11 +927,31 @@ impl OverlayApp {
 
     /// Handle a key press in [`DisplayMode::Keyboard`]. Illuminates the mapped
     /// physical key (if illuminable) and updates the optional combo banner.
-    fn press_keyboard(&mut self, key_id: KeyId, text: String, born: Instant) -> bool {
-        let layout = crate::keyboard::resolve(&self.config.keyboard_layout);
+    /// `phys` names the key by its scan code (see
+    /// [`crate::keyboard::phys_id`]); generic keyboards light by it.
+    fn press_keyboard(
+        &mut self,
+        key_id: KeyId,
+        phys: Option<KeyId>,
+        text: String,
+        born: Instant,
+    ) -> bool {
+        // The keyboard may have changed with this key (Win+Space, another
+        // window's language), and a keypad key reveals the keypad.
+        self.refresh_auto_layout();
+        if !self.config.keyboard_numpad_detected
+            && crate::keyboard::is_numpad_keystroke(key_id.0, phys)
+            && keyboard_view(&self.config).0.has_numpad()
+        {
+            self.note_numpad_detected();
+        }
+        let (layout, numpad) = keyboard_view(&self.config);
         let mut changed = false;
 
-        if let Some(key_index) = layout.key_index_for_code(key_id) {
+        let key_index = layout
+            .key_index_for_event(key_id, phys)
+            .filter(|&i| numpad || !layout.is_numpad_key(i));
+        if let Some(key_index) = key_index {
             if let Some(existing) = self.kb_keys.get(&key_id) {
                 if matches!(existing.state, KeyState::Held) {
                     return false;
@@ -888,8 +966,11 @@ impl OverlayApp {
                 },
             );
             changed = true;
-            // fn never reports itself: light it with a key only fn produces.
-            if crate::keyboard::implies_fn(key_id, crate::battery::f_keys_standard()) {
+            // fn never reports itself: light it with a key only fn produces
+            // (on the MX Keys Mini, the only keyboard drawn with fn).
+            if layout.family == crate::keyboard::LayoutFamily::MxKeysMini
+                && crate::keyboard::implies_fn(key_id, crate::battery::f_keys_standard())
+            {
                 if let Some(fn_index) = layout.key_index_for_code(crate::keyboard::FN_KEY) {
                     self.kb_keys.insert(
                         fn_companion(key_id),
@@ -1092,7 +1173,12 @@ impl OverlayApp {
         };
 
         if self.config.display_mode == DisplayMode::Keyboard {
-            let layout = crate::keyboard::resolve(&self.config.keyboard_layout);
+            let (layout, numpad) = keyboard_view(&self.config);
+            let locks = LockLeds {
+                caps: self.caps_on,
+                num: self.num_on,
+                scroll: self.scroll_on,
+            };
             if self.edit_mode {
                 let plate = edit_plate_text(
                     self.config.x,
@@ -1103,11 +1189,12 @@ impl OverlayApp {
                 );
                 let pixmap = renderer.render_keyboard(
                     layout,
+                    numpad,
                     self.config.keyboard_scale,
                     self.config.keyboard_show_combo,
                     &self.config.theme,
                     &[],
-                    false,
+                    LockLeds::default(),
                     self.config.keyboard_legends,
                     self.battery,
                     self.channel,
@@ -1167,11 +1254,12 @@ impl OverlayApp {
 
             let _ = renderer.render_keyboard(
                 layout,
+                numpad,
                 self.config.keyboard_scale,
                 self.config.keyboard_show_combo,
                 &self.config.theme,
                 &lit_keys,
-                self.caps_on,
+                locks,
                 self.config.keyboard_legends,
                 self.battery,
                 self.channel,
@@ -1185,6 +1273,7 @@ impl OverlayApp {
             let pixmap = if self.kb_minimized {
                 let m = KeyboardMetrics::new(
                     layout,
+                    numpad,
                     self.config.keyboard_scale,
                     self.config.keyboard_show_combo,
                 );
@@ -1507,9 +1596,10 @@ impl OverlayApp {
         {
             return None;
         }
-        let layout = crate::keyboard::resolve(&self.config.keyboard_layout);
+        let (layout, numpad) = keyboard_view(&self.config);
         let m = KeyboardMetrics::new(
             layout,
+            numpad,
             self.config.keyboard_scale,
             self.config.keyboard_show_combo,
         );
@@ -1522,7 +1612,11 @@ impl OverlayApp {
         if inside(m.minimize_rect()) {
             return Some(KbZone::Minimize);
         }
-        for (opt, rect) in KeyLegends::ALL.into_iter().zip(m.legend_option_rects()) {
+        for (opt, rect) in KeyLegends::ALL
+            .into_iter()
+            .zip(m.legend_option_rects())
+            .take(m.legend_option_count())
+        {
             if inside(rect) {
                 return Some(KbZone::Legends(opt));
             }
@@ -1622,6 +1716,72 @@ impl OverlayApp {
         }
     }
 
+    /// The layout `"auto"` stands for right now (see
+    /// [`crate::keyboard::auto_layout`]), or `None` when another layout is
+    /// chosen. Until the HID++ reader knows whether an MX Keys Mini is there,
+    /// the last answer stands.
+    fn auto_layout_id(&self) -> Option<&'static str> {
+        if self.config.keyboard_layout != crate::keyboard::AUTO_ID {
+            return None;
+        }
+        let mx = crate::battery::mx_keys_mini().unwrap_or_else(|| {
+            self.config.keyboard_auto_layout == crate::keyboard::mx_keys_mini().id
+        });
+        Some(crate::keyboard::auto_layout(mx, crate::hook::foreground_klid()).id)
+    }
+
+    /// Follow the keyboard `"auto"` stands for: redraw (and resize) when it
+    /// changes, and save it so the next start shows it straight away.
+    fn refresh_auto_layout(&mut self) {
+        if self.config.display_mode != DisplayMode::Keyboard {
+            return;
+        }
+        let Some(id) = self.auto_layout_id() else {
+            return;
+        };
+        if self.config.keyboard_auto_layout == id {
+            return;
+        }
+        log::info!("Automatic keyboard layout: {id}");
+        self.config.keyboard_auto_layout = id.to_string();
+        self.keyboard_shape_changed();
+        save_learned_setting("the automatic keyboard layout", |o| {
+            o.keyboard_auto_layout = id.to_string();
+        });
+    }
+
+    /// A numeric keypad key was pressed: from now on (with the keypad on
+    /// "auto") the generic keyboard shows its keypad. Saved for next time.
+    fn note_numpad_detected(&mut self) {
+        log::info!("Numeric keypad detected");
+        self.config.keyboard_numpad_detected = true;
+        self.keyboard_shape_changed();
+        save_learned_setting("the numeric keypad detection", |o| {
+            o.keyboard_numpad_detected = true;
+        });
+    }
+
+    /// The keyboard drawn changed (another layout, keypad shown): forget lit
+    /// keys and resize the window to it, keeping its top-left corner (or
+    /// its place in the screen grid).
+    fn keyboard_shape_changed(&mut self) {
+        self.clear_active_keys();
+        let (w, h) = canvas_size_for(&self.config);
+        if (w, h) != (self.canvas_w, self.canvas_h) {
+            self.canvas_w = w;
+            self.canvas_h = h;
+            // Placed in a cell of the screen grid: stay centered in it.
+            if (1..=9).contains(&self.config.grid_cell) {
+                if let Ok(mons) = monitors::enumerate() {
+                    self.resolve_placement(&mons);
+                }
+            }
+            self.recreate_surfaces();
+        }
+        self.last_empty = false;
+        self.request_redraw();
+    }
+
     /// Enter one-shot edit-position mode: cache the monitor layout for the live
     /// plate and make the window catch the mouse anywhere.
     fn enter_edit_mode(&mut self) {
@@ -1678,14 +1838,16 @@ impl OverlayApp {
         if fn_lock != self.fn_lock {
             // fn+esc toggled it (not the first reading): show the press and,
             // like Logi Options+, what the top row sends now.
-            if self.fn_lock.is_some() && fn_lock.is_some() && !self.edit_mode {
+            let mx =
+                keyboard_view(&self.config).0.family == crate::keyboard::LayoutFamily::MxKeysMini;
+            if self.fn_lock.is_some() && fn_lock.is_some() && !self.edit_mode && mx {
                 let label = if fn_lock == Some(true) {
                     "F-Keys"
                 } else {
                     "Media Keys"
                 };
                 log::debug!("fn lock toggled: {label}");
-                self.press_keyboard(hidpp_key(0), label.to_string(), now);
+                self.press_keyboard(hidpp_key(0), None, label.to_string(), now);
                 self.fn_lock_flash_until = Some(now + FN_LOCK_FLASH);
             }
             self.fn_lock = fn_lock;
@@ -1698,7 +1860,7 @@ impl OverlayApp {
                 let bit = 1 << col;
                 match (self.hid_held & bit != 0, held & bit != 0) {
                     (false, true) if !self.edit_mode => {
-                        self.press_keyboard(hidpp_key(col), String::new(), now);
+                        self.press_keyboard(hidpp_key(col), None, String::new(), now);
                     }
                     (true, false) => {
                         self.release_keyboard(hidpp_key(col), now);
@@ -1867,12 +2029,13 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         match command {
             RenderCommand::KeyDown {
                 key_id,
+                phys,
                 text,
                 timestamp,
                 modifiers,
             } => {
                 // While repositioning, swallow keystrokes so only the plate shows.
-                if !self.edit_mode && self.press(key_id, text, timestamp, modifiers) {
+                if !self.edit_mode && self.press(key_id, phys, text, timestamp, modifiers) {
                     self.request_redraw();
                 }
             }
@@ -1891,9 +2054,12 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
 
         // Keep the tracked Caps Lock state honest (it drives the LED and the
         // letter case of labels) by checking it against Windows every second.
+        // The same for Num and Scroll Lock, and follow the keyboard "auto"
+        // stands for when only the Windows language changed (no key typed).
         if self.last_caps_resync.elapsed() >= CAPS_RESYNC_EVERY {
             self.last_caps_resync = Instant::now();
-            crate::hook::resync_caps_lock();
+            crate::hook::resync_locks();
+            self.refresh_auto_layout();
         }
 
         // Mirror the Caps Lock LED. A toggle arrives with a key event, which
@@ -1911,6 +2077,12 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
                 self.last_empty = false;
                 self.request_redraw();
             }
+            // An MX Keys Mini found (or another keyboard) changes "auto".
+            let mx = crate::battery::mx_keys_mini();
+            if mx != self.mx_seen {
+                self.mx_seen = mx;
+                self.refresh_auto_layout();
+            }
             self.poll_keyboard_hidpp();
         }
 
@@ -1919,6 +2091,12 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             if caps != self.caps_on {
                 log::debug!("caps lock led: {caps}");
                 self.caps_on = caps;
+                self.request_redraw();
+            }
+            let (num, scroll) = (crate::hook::num_lock_on(), crate::hook::scroll_lock_on());
+            if (num, scroll) != (self.num_on, self.scroll_on) {
+                self.num_on = num;
+                self.scroll_on = scroll;
                 self.request_redraw();
             }
         }
@@ -2416,9 +2594,9 @@ mod tests {
     fn consecutive_taps_coalesce_into_counter() {
         let mut app = app();
         let t = Instant::now();
-        app.press(KEY_A, "a".into(), t, no_mods());
+        app.press(KEY_A, None, "a".into(), t, no_mods());
         app.release(KEY_A, t);
-        app.press(KEY_A, "a".into(), t, no_mods()); // same key again, within the tap window
+        app.press(KEY_A, None, "a".into(), t, no_mods()); // same key again, within the tap window
 
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().repeats, 2);
@@ -2428,11 +2606,11 @@ mod tests {
     fn a_different_key_resets_the_counter() {
         let mut app = app();
         let t = Instant::now();
-        app.press(KEY_A, "a".into(), t, no_mods());
+        app.press(KEY_A, None, "a".into(), t, no_mods());
         app.release(KEY_A, t);
-        app.press(KEY_B, "b".into(), t, no_mods()); // another key in between
+        app.press(KEY_B, None, "b".into(), t, no_mods()); // another key in between
         app.release(KEY_B, t);
-        app.press(KEY_A, "a".into(), t, no_mods()); // back to A must NOT continue A's count
+        app.press(KEY_A, None, "a".into(), t, no_mods()); // back to A must NOT continue A's count
 
         let last = app.keycaps.back().unwrap();
         assert_eq!(last.key_id, KEY_A);
@@ -2446,8 +2624,8 @@ mod tests {
     fn autorepeat_while_held_does_not_stack() {
         let mut app = app();
         let t = Instant::now();
-        app.press(KEY_A, "a".into(), t, no_mods());
-        app.press(KEY_A, "a".into(), t, no_mods()); // OS auto-repeat while still held
+        app.press(KEY_A, None, "a".into(), t, no_mods());
+        app.press(KEY_A, None, "a".into(), t, no_mods()); // OS auto-repeat while still held
 
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().repeats, 1);
@@ -2461,8 +2639,8 @@ mod tests {
         let mic_key = crate::events::key_id(0xFF, 0x63);
 
         // Hold Fn and press Mic: both must appear as distinct keycaps.
-        app.press(fn_key, "Fn".into(), t, no_mods());
-        app.press(mic_key, "Mic".into(), t, no_mods());
+        app.press(fn_key, None, "Fn".into(), t, no_mods());
+        app.press(mic_key, None, "Mic".into(), t, no_mods());
         assert_eq!(app.keycaps.len(), 2);
         assert_eq!(app.keycaps[0].text, "Fn");
         assert_eq!(app.keycaps[1].text, "Mic");
@@ -2483,7 +2661,7 @@ mod tests {
         let t = Instant::now();
         let mic_key = crate::events::key_id(0xFF, 0x63);
 
-        app.press(mic_key, "Mic".into(), t, no_mods());
+        app.press(mic_key, None, "Mic".into(), t, no_mods());
         // If a driver sends KeyUp (0xFF, 0) while only Mic is held, release Mic.
         app.release((0xFF, 0), t);
         assert!(matches!(app.keycaps[0].state, KeyState::Released { .. }));
@@ -2496,10 +2674,10 @@ mod tests {
         let t = Instant::now();
         // Press Ctrl (shows as a held keycap because Modifiers state at the
         // time of the press contains ctrl).
-        app.press(KEY_CTRL, "Ctrl".into(), t, ctrl());
+        app.press(KEY_CTRL, None, "Ctrl".into(), t, ctrl());
         // Now press 'S' while Ctrl is still held. With coalesce on, the Ctrl
         // keycap should be replaced by "Ctrl+S" instead of a new keycap added.
-        app.press(KEY_S, "Ctrl+S".into(), t, ctrl());
+        app.press(KEY_S, None, "Ctrl+S".into(), t, ctrl());
         assert_eq!(app.keycaps.len(), 1);
         assert_eq!(app.keycaps.back().unwrap().text, "Ctrl+S");
     }
@@ -2509,8 +2687,8 @@ mod tests {
         let mut app = app();
         app.config.coalesce_modifiers = false;
         let t = Instant::now();
-        app.press(KEY_CTRL, "Ctrl".into(), t, ctrl());
-        app.press(KEY_S, "Ctrl+S".into(), t, ctrl());
+        app.press(KEY_CTRL, None, "Ctrl".into(), t, ctrl());
+        app.press(KEY_S, None, "Ctrl+S".into(), t, ctrl());
         assert_eq!(app.keycaps.len(), 2, "default behavior must keep stacking");
     }
 
@@ -2608,6 +2786,7 @@ mod tests {
 
         let mut app = app();
         app.config.display_mode = DisplayMode::Keyboard;
+        app.config.keyboard_layout = "compact-us".into(); // the MX Keys Mini (fn, F1-F5)
         let t = Instant::now();
 
         let lctrl = crate::keyboard::vk(VK_LCONTROL);
@@ -2616,7 +2795,7 @@ mod tests {
 
         // fn never reaches the computer: the unassigned VK 0xFF placeholder
         // matches no key on the drawing.
-        app.press((0xFF, 0), String::new(), t, no_mods());
+        app.press((0xFF, 0), None, String::new(), t, no_mods());
         assert!(
             app.kb_keys.is_empty(),
             "the VK 0xFF placeholder must not illuminate"
@@ -2626,7 +2805,7 @@ mod tests {
         // own keys. The fn lock is unknown here (no HID++ thread in tests), so
         // fn is not deduced from them: only the five F-keys are lit.
         for f in [VK_F1, VK_F2, VK_F3, VK_F4, VK_F5] {
-            app.press(crate::keyboard::vk(f), String::new(), t, no_mods());
+            app.press(crate::keyboard::vk(f), None, String::new(), t, no_mods());
         }
         assert_eq!(app.kb_keys.len(), 5, "F1..F5 light their own keys only");
         app.clear_active_keys();
@@ -2638,9 +2817,9 @@ mod tests {
 
         // Press Ctrl + Shift + T simultaneously: all three keys stay lit, and
         // the combo banner reflects "Ctrl+Shift+T".
-        assert!(app.press(lctrl, "Ctrl".into(), t, ctrl()));
-        assert!(app.press(lshift, "Shift".into(), t, ctrl()));
-        assert!(app.press(key_t, "Ctrl+Shift+T".into(), t, ctrl()));
+        assert!(app.press(lctrl, None, "Ctrl".into(), t, ctrl()));
+        assert!(app.press(lshift, None, "Shift".into(), t, ctrl()));
+        assert!(app.press(key_t, None, "Ctrl+Shift+T".into(), t, ctrl()));
         assert_eq!(app.kb_keys.len(), 3);
         assert_eq!(
             app.kb_combo.as_ref().map(|c| c.text.as_str()),
@@ -2674,12 +2853,112 @@ mod tests {
     }
 
     #[test]
+    fn generic_keyboard_lights_by_position_and_reveals_its_keypad() {
+        use crate::keyboard::phys_id;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        let mut app = app();
+        app.config.display_mode = DisplayMode::Keyboard;
+        app.config.keyboard_layout = "generic-es-la".into();
+        let t = Instant::now();
+        let lit = |app: &OverlayApp| -> Vec<&'static str> {
+            let layout = crate::keyboard::resolve_config(&app.config);
+            let mut v: Vec<_> = app
+                .kb_keys
+                .values()
+                .map(|e| layout.keys[e.key_index].primary)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+
+        // The key right of L is Ñ, whatever VK Windows gives it.
+        app.press(
+            (u32::from(VK_OEM_1), 0),
+            phys_id(0x27, false),
+            "ñ".into(),
+            t,
+            no_mods(),
+        );
+        assert_eq!(lit(&app), ["Ñ"]);
+        app.clear_active_keys();
+
+        // The Ctrl Windows sends with AltGr lights nothing; AltGr itself does.
+        let altgr_ctrl = phys_id(0x21D, false);
+        app.press(
+            crate::keyboard::vk(VK_LCONTROL),
+            altgr_ctrl,
+            String::new(),
+            t,
+            no_mods(),
+        );
+        app.press(
+            crate::keyboard::vk(VK_RMENU),
+            phys_id(0x38, true),
+            String::new(),
+            t,
+            no_mods(),
+        );
+        assert_eq!(lit(&app), ["Alt Gr"]);
+        app.clear_active_keys();
+
+        // Home on the navigation cluster: no keypad yet.
+        let (w0, _) = canvas_size_for(&app.config);
+        app.press(
+            crate::keyboard::vk(VK_HOME),
+            phys_id(0x47, true),
+            String::new(),
+            t,
+            no_mods(),
+        );
+        assert_eq!(lit(&app), ["Inicio"]);
+        assert!(!app.config.keyboard_numpad_detected);
+        app.clear_active_keys();
+
+        // A keypad digit reveals the keypad (wider window) and lights there.
+        app.press(
+            crate::keyboard::vk(VK_NUMPAD7),
+            phys_id(0x47, false),
+            "7".into(),
+            t,
+            no_mods(),
+        );
+        assert!(app.config.keyboard_numpad_detected);
+        assert!(canvas_size_for(&app.config).0 > w0);
+        assert_eq!(lit(&app), ["7"]);
+        app.clear_active_keys();
+
+        // Keypad 7 with Num Lock off arrives as Home, without the E0 prefix.
+        app.press(
+            crate::keyboard::vk(VK_HOME),
+            phys_id(0x47, false),
+            String::new(),
+            t,
+            no_mods(),
+        );
+        assert_eq!(lit(&app), ["7"]);
+        app.clear_active_keys();
+
+        // Hidden keypad: its keys light nothing.
+        app.config.keyboard_numpad = crate::config::NumpadMode::Hide;
+        app.press(
+            crate::keyboard::vk(VK_NUMPAD8),
+            phys_id(0x48, false),
+            "8".into(),
+            t,
+            no_mods(),
+        );
+        assert!(lit(&app).is_empty());
+    }
+
+    #[test]
     fn keyboard_mode_auto_releases_stuck_keys_after_max_held() {
         let mut app = app();
         app.config.display_mode = DisplayMode::Keyboard;
+        app.config.keyboard_layout = "compact-us".into();
         let t = Instant::now();
 
-        app.press(KEY_A, "a".into(), t, no_mods());
+        app.press(KEY_A, None, "a".into(), t, no_mods());
         assert!(matches!(app.kb_keys[&KEY_A].state, KeyState::Held));
 
         // At MAX_HELD the stuck key auto-transitions to Released.
