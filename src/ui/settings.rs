@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::config::{
-    Anchor, Config, DisplayMode, KeyLegends, LabelMode, NumpadMode, OverlayConfig,
-    KEYBOARD_SCALE_MAX, KEYBOARD_SCALE_MIN,
+    Anchor, Config, DisplayMode, KeyHighlight, KeyLegends, LabelMode, NumpadMode, OverlayConfig,
+    KEYBOARD_MAX_KEYS_MAX, KEYBOARD_SCALE_MAX, KEYBOARD_SCALE_MIN,
 };
 use crate::filter::{AppRule, FilterMode, SmartAction};
 use crate::monitors::{self, Monitor};
@@ -739,6 +739,13 @@ impl SettingsApp {
                     }
                 });
             }
+            ui.horizontal(|ui| {
+                ui.label("Al pulsar una tecla:");
+                for value in KeyHighlight::ALL {
+                    let text = value.label();
+                    ui.radio_value(&mut self.config.overlay.keyboard_highlight, value, text);
+                }
+            });
 
             ui.add(
                 egui::Slider::new(
@@ -763,6 +770,13 @@ impl SettingsApp {
                 "Mostrar combinación encima",
             );
             if self.config.overlay.keyboard_show_combo {
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.config.overlay.keyboard_max_keys,
+                        1..=KEYBOARD_MAX_KEYS_MAX,
+                    )
+                    .text("Máx. teclas"),
+                );
                 ui.add(
                     egui::Slider::new(&mut self.config.overlay.duration_ms, 300..=5000)
                         .text("Duración de combinación (ms)"),

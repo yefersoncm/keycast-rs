@@ -25,13 +25,13 @@ use tiny_skia::{
 };
 
 use crate::battery::BatteryStatus;
-use crate::config::KeyLegends;
 use crate::config::{sanitize_keyboard_scale, Anchor, OverlayConfig, ThemeConfig};
+use crate::config::{KeyHighlight, KeyLegends};
 use crate::keyboard::KeyboardLayout;
 use crate::overlay::keyboard_renderer::{
-    build_base_pixmap, cache_layout_glyphs, paint_combo_banner, paint_edit_plate, paint_lit_key,
-    paint_lock_leds, paint_resize_glow, ComboBanner, KeyboardCache, KeyboardCacheKey,
-    KeyboardMetrics, LitKey, LockLeds, ScaledGlyphCache,
+    build_base_pixmap, cache_layout_glyphs, paint_combo_banners, paint_edit_plate, paint_lit_key,
+    paint_lock_leds, paint_resize_glow, ComboBanner, KeyIndicators, KeyboardCache,
+    KeyboardCacheKey, KeyboardMetrics, LitKey, LockLeds, ScaledGlyphCache,
 };
 use crate::overlay::styles::{self, KeycapCtx, Style};
 
@@ -380,12 +380,13 @@ impl Renderer {
         lit_keys: &[LitKey],
         locks: LockLeds,
         legends: KeyLegends,
+        highlight: KeyHighlight,
         battery: Option<BatteryStatus>,
         channel: Option<u8>,
         fn_lock: bool,
         show_battery_percent: bool,
         grip_hot: bool,
-        combo: Option<ComboBanner<'_>>,
+        combo: &[ComboBanner<'_>],
         edit_plate: Option<&str>,
     ) -> &Pixmap {
         self.handle_rect = None;
@@ -465,6 +466,8 @@ impl Renderer {
                     key_def,
                     theme,
                     legends,
+                    highlight,
+                    KeyIndicators { channel, fn_lock },
                     lit.intensity,
                 );
             }
@@ -477,16 +480,14 @@ impl Renderer {
             paint_resize_glow(&mut self.pixmap, &metrics);
         }
 
-        if let Some(banner) = combo {
-            paint_combo_banner(
-                &mut self.pixmap,
-                &mut self.kb_glyphs,
-                &self.font,
-                &metrics,
-                theme,
-                banner,
-            );
-        }
+        paint_combo_banners(
+            &mut self.pixmap,
+            &mut self.kb_glyphs,
+            &self.font,
+            &metrics,
+            theme,
+            combo,
+        );
 
         if let Some(plate_text) = edit_plate {
             paint_edit_plate(
@@ -1032,15 +1033,16 @@ mod tests {
             &lit,
             LockLeds::default(),
             KeyLegends::Real,
+            KeyHighlight::Fill,
             None,
             None,
             false,
             false,
             false,
-            Some(ComboBanner {
+            &[ComboBanner {
                 text: "Ctrl+Shift+T",
                 opacity: 1.0,
-            }),
+            }],
             None,
         );
 
@@ -1111,15 +1113,16 @@ mod tests {
             &lit,
             LockLeds::default(),
             KeyLegends::Real,
+            KeyHighlight::Fill,
             None,
             None,
             false,
             false,
             false,
-            Some(ComboBanner {
+            &[ComboBanner {
                 text: "Ctrl+Shift+T",
                 opacity: 1.0,
-            }),
+            }],
             None,
         );
         assert_eq!(renderer.keyboard_base_builds(), 1);
@@ -1146,15 +1149,16 @@ mod tests {
                 &frame_lit,
                 LockLeds::default(),
                 KeyLegends::Real,
+                KeyHighlight::Fill,
                 None,
                 None,
                 false,
                 false,
                 false,
-                Some(ComboBanner {
+                &[ComboBanner {
                     text: "Ctrl+Shift+T",
                     opacity: fade,
-                }),
+                }],
                 None,
             );
         }
@@ -1186,14 +1190,232 @@ mod tests {
             &lit,
             LockLeds::default(),
             KeyLegends::Real,
+            KeyHighlight::Fill,
             None,
             None,
             false,
             false,
             false,
-            None,
+            &[],
             None,
         );
         assert_eq!(renderer.keyboard_base_builds(), 2);
+    }
+
+    /// A renderer sized for `layout` at scale 1.0 without the combo strip.
+    fn highlight_renderer(layout: &KeyboardLayout) -> Renderer {
+        let metrics = KeyboardMetrics::new(layout, false, 1.0, false);
+        Renderer::new(metrics.canvas_w, metrics.canvas_h, 32).expect("renderer")
+    }
+
+    /// One keyboard frame with `lit` keys, without banner or LEDs.
+    fn highlight_frame(
+        renderer: &mut Renderer,
+        layout: &'static KeyboardLayout,
+        legends: KeyLegends,
+        highlight: KeyHighlight,
+        lit: &[LitKey],
+    ) -> Pixmap {
+        renderer
+            .render_keyboard(
+                layout,
+                false,
+                1.0,
+                false,
+                &ThemeConfig::default(),
+                lit,
+                LockLeds::default(),
+                legends,
+                highlight,
+                None,
+                None,
+                false,
+                false,
+                false,
+                &[],
+                None,
+            )
+            .clone()
+    }
+
+    fn lit_at(index: usize, intensity: f32) -> [LitKey; 1] {
+        [LitKey { index, intensity }]
+    }
+
+    fn is_green(p: &tiny_skia::PremultipliedColorU8) -> bool {
+        p.green() > 150 && p.green() > p.red().saturating_add(60) && p.green() > p.blue()
+    }
+
+    fn changed_pixels(a: &Pixmap, b: &Pixmap) -> Vec<(usize, tiny_skia::PremultipliedColorU8)> {
+        a.pixels()
+            .iter()
+            .zip(b.pixels())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, (_, &b))| (i, b))
+            .collect()
+    }
+
+    #[test]
+    fn legend_highlight_lights_only_the_content_of_the_pressed_key() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        let layout = crate::keyboard::mx_keys_mini();
+        let index = layout
+            .key_index_for_code(crate::keyboard::vk(b'T' as u16))
+            .unwrap();
+        let key = &layout.keys[index];
+        let metrics = KeyboardMetrics::new(layout, false, 1.0, false);
+        let renderer = &mut highlight_renderer(layout);
+        let rest = highlight_frame(
+            renderer,
+            layout,
+            KeyLegends::Real,
+            KeyHighlight::Legend,
+            &[],
+        );
+        let lit = highlight_frame(
+            renderer,
+            layout,
+            KeyLegends::Real,
+            KeyHighlight::Legend,
+            &lit_at(index, 1.0),
+        );
+
+        // The key's cell, plus the few pixels the glow may reach.
+        let left = metrics.matrix_x + key.x * metrics.unit_px - 4.0;
+        let top = metrics.matrix_y + key.y * metrics.unit_px - 4.0;
+        let right = left + key.w * metrics.unit_px + 8.0;
+        let bottom = top + key.h * metrics.unit_px + 8.0;
+        let changed = changed_pixels(&rest, &lit);
+        assert!(!changed.is_empty());
+        for &(i, p) in &changed {
+            let x = (i % rest.width() as usize) as f32;
+            let y = (i / rest.width() as usize) as f32;
+            assert!(
+                x >= left && x <= right && y >= top && y <= bottom,
+                "pixel ({x}, {y}) changed far from the key"
+            );
+            // The default accent is blue: nothing may turn bluish.
+            assert!(
+                p.blue() <= p.green().saturating_add(20),
+                "accent-colored pixel {p:?}"
+            );
+        }
+        assert!(changed.iter().any(|(_, p)| is_green(p)));
+
+        // A nearly faded key is nearly the resting image.
+        let faded = highlight_frame(
+            renderer,
+            layout,
+            KeyLegends::Real,
+            KeyHighlight::Legend,
+            &lit_at(index, 0.02),
+        );
+        let worst = rest
+            .data()
+            .iter()
+            .zip(faded.data())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= 6, "faded frame differs by {worst}");
+
+        // The space bar has no legend, but still shows the press in green.
+        let space = layout
+            .key_index_for_code(crate::keyboard::vk(VK_SPACE))
+            .unwrap();
+        let frame = highlight_frame(
+            renderer,
+            layout,
+            KeyLegends::Real,
+            KeyHighlight::Legend,
+            &lit_at(space, 1.0),
+        );
+        assert!(changed_pixels(&rest, &frame)
+            .iter()
+            .any(|(_, p)| is_green(p)));
+    }
+
+    /// A keyboard frame with the given banner texts, oldest first.
+    fn banner_frame(scale: f32, texts: &[&str]) -> Pixmap {
+        let layout = crate::keyboard::mx_keys_mini();
+        let metrics = KeyboardMetrics::new(layout, false, scale, true);
+        let mut renderer = Renderer::new(metrics.canvas_w, metrics.canvas_h, 32).expect("renderer");
+        let banners: Vec<ComboBanner> = texts
+            .iter()
+            .map(|&text| ComboBanner { text, opacity: 1.0 })
+            .collect();
+        renderer
+            .render_keyboard(
+                layout,
+                false,
+                scale,
+                true,
+                &ThemeConfig::default(),
+                &[],
+                LockLeds::default(),
+                KeyLegends::Real,
+                KeyHighlight::Fill,
+                None,
+                None,
+                false,
+                false,
+                false,
+                &banners,
+                None,
+            )
+            .clone()
+    }
+
+    #[test]
+    fn banner_row_drops_the_oldest_pills_that_do_not_fit() {
+        let many = ["Ctrl+Shift+F12"; 12];
+        let full = banner_frame(0.5, &many);
+        // The keyboard is far narrower than twelve pills: the same frame as
+        // with only those that fit.
+        assert!((1..12).any(|n| banner_frame(0.5, &many[..n]).data() == full.data()));
+        // A newest pill that differs still shows, at the right end.
+        let mut newest = many;
+        newest[11] = "Z";
+        assert_ne!(banner_frame(0.5, &newest).data(), full.data());
+        // The oldest does not fit, so changing it changes nothing.
+        let mut oldest = many;
+        oldest[0] = "Z";
+        assert_eq!(banner_frame(0.5, &oldest).data(), full.data());
+        // Order matters: oldest on the left.
+        assert_ne!(
+            banner_frame(1.0, &["a", "b"]).data(),
+            banner_frame(1.0, &["b", "a"]).data()
+        );
+    }
+
+    #[test]
+    fn every_key_shows_green_content_in_every_layout_and_legends() {
+        for &layout in crate::keyboard::available() {
+            let renderer = &mut highlight_renderer(layout);
+            for legends in KeyLegends::ALL {
+                let highlight = KeyHighlight::Legend;
+                let rest = highlight_frame(renderer, layout, legends, highlight, &[]);
+                let visible = layout.visible_keys(false);
+                for (index, key) in visible.iter().enumerate() {
+                    if !key.is_illuminable() {
+                        continue;
+                    }
+                    let lit =
+                        highlight_frame(renderer, layout, legends, highlight, &lit_at(index, 1.0));
+                    let green = changed_pixels(&rest, &lit)
+                        .iter()
+                        .filter(|(_, p)| is_green(p))
+                        .count();
+                    assert!(
+                        green >= 4,
+                        "{} {legends:?} {highlight:?} key {:?}: {green} green pixels",
+                        layout.id,
+                        key.primary
+                    );
+                }
+            }
+        }
     }
 }

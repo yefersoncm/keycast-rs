@@ -3,8 +3,13 @@
 //! Shows the KeyCast icon in the notification area with a right-click menu:
 //!   - "Mostrar teclas" (check): toggles the runtime privacy pause.
 //!   - "Teclas sueltas" / "Teclado" (one checked): what the overlay shows.
+//!   - "Al pulsar una tecla" (submenu, one checked): how the keyboard shows a
+//!     pressed key.
 //!   - "Editar posición" and "Ajustes…".
 //!   - "Salir": quits the app cleanly.
+//!
+//! Right-clicking the on-screen keyboard's top bar opens this same menu there
+//! (see [`Tray::show_context_menu`]).
 //!
 //! The tray icon and its menu items hold `Rc`s, so they are not `Send`; they
 //! must be created and used on the thread running the message loop — here, the
@@ -13,11 +18,20 @@
 //! exposed here, including "Editar posición", which enters the overlay's
 //! drag-to-reposition mode.
 
-use anyhow::{anyhow, Context, Result};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use std::cell::{Cell, RefCell};
 
-use crate::config::DisplayMode;
+use anyhow::{anyhow, Context, Result};
+use tray_icon::menu::{
+    CheckMenuItem, ContextMenu, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, PostMessageW, SetForegroundWindow, WM_APP,
+};
+
+use crate::config::{DisplayMode, KeyHighlight};
 use crate::ui::icon;
 
 /// Side length of the generated tray icon, in pixels.
@@ -28,6 +42,8 @@ pub struct Tray {
     /// Kept alive so the icon stays in the notification area; on drop the icon
     /// is removed (avoids the "ghost icon until you hover" Windows annoyance).
     _icon: TrayIcon,
+    /// The menu itself, also shown over the on-screen keyboard.
+    menu: Menu,
     /// The "Mostrar teclas" checkbox. muda flips its checkmark on click, so after
     /// a menu event its `is_checked()` is the new, authoritative state.
     pub show_keys_item: CheckMenuItem,
@@ -35,6 +51,8 @@ pub struct Tray {
     /// clicked item's check itself, so the overlay re-syncs both afterwards).
     keys_mode_item: CheckMenuItem,
     keyboard_mode_item: CheckMenuItem,
+    /// One item per [`KeyHighlight`] style, in [`KeyHighlight::ALL`] order.
+    highlight_items: Vec<(KeyHighlight, CheckMenuItem)>,
     /// Cached ids so a `MenuEvent` can be matched back to the item clicked.
     pub show_keys_id: MenuId,
     pub keys_mode_id: MenuId,
@@ -47,14 +65,27 @@ pub struct Tray {
 impl Tray {
     /// Build the tray icon and context menu. `show_keys` sets the initial state
     /// of the "Mostrar teclas" checkbox (checked = keystrokes visible), `mode`
-    /// which display mode is checked.
-    pub fn build(show_keys: bool, mode: DisplayMode) -> Result<Self> {
+    /// which display mode is checked, `highlight` which pressed-key style.
+    pub fn build(show_keys: bool, mode: DisplayMode, highlight: KeyHighlight) -> Result<Self> {
         let menu = Menu::new();
         let show_keys_item = CheckMenuItem::new("Mostrar teclas", true, show_keys, None);
         let keys_mode_item =
             CheckMenuItem::new("Teclas sueltas", true, mode == DisplayMode::Keys, None);
         let keyboard_mode_item =
             CheckMenuItem::new("Teclado", true, mode == DisplayMode::Keyboard, None);
+        let highlight_menu = Submenu::new("Al pulsar una tecla", true);
+        let highlight_items: Vec<_> = KeyHighlight::ALL
+            .into_iter()
+            .map(|style| {
+                let item = CheckMenuItem::new(style.label(), true, style == highlight, None);
+                (style, item)
+            })
+            .collect();
+        for (_, item) in &highlight_items {
+            highlight_menu
+                .append(item)
+                .context("append pressed-key style menu item")?;
+        }
         let edit_position_item = MenuItem::new("Editar posición", true, None);
         let settings_item = MenuItem::new("Ajustes…", true, None);
         let quit_item = MenuItem::new("Salir", true, None);
@@ -66,6 +97,8 @@ impl Tray {
             .context("append 'Teclas sueltas' menu item")?;
         menu.append(&keyboard_mode_item)
             .context("append 'Teclado' menu item")?;
+        menu.append(&highlight_menu)
+            .context("append 'Al pulsar una tecla' submenu")?;
         menu.append(&PredefinedMenuItem::separator())
             .context("append menu separator")?;
         menu.append(&edit_position_item)
@@ -79,7 +112,7 @@ impl Tray {
 
         let icon = make_icon().context("build tray icon image")?;
         let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_tooltip("KeyCast")
             .with_icon(icon)
             .build()
@@ -96,7 +129,9 @@ impl Tray {
             show_keys_item,
             keys_mode_item,
             keyboard_mode_item,
+            highlight_items,
             _icon: tray,
+            menu,
         })
     }
 
@@ -105,6 +140,112 @@ impl Tray {
         self.keys_mode_item.set_checked(mode == DisplayMode::Keys);
         self.keyboard_mode_item
             .set_checked(mode == DisplayMode::Keyboard);
+    }
+
+    /// Open the tray menu at the mouse cursor, for a right click on the
+    /// overlay window `hwnd`. Returns at once: the menu (which is modal) is
+    /// shown from the window's message handling, outside winit's event
+    /// handler, so that keystrokes and redraws keep being handled while it is
+    /// open. Its clicks arrive as the same [`tray_icon::menu::MenuEvent`]s.
+    pub fn show_context_menu(&self, hwnd: HWND) {
+        // Clones share the items (and the native menu).
+        CONTEXT_MENU.with(|m| *m.borrow_mut() = Some(self.menu.clone()));
+        // SAFETY: `hwnd` is our own window, used from its own thread; setting
+        // the same subclass again only updates it.
+        unsafe {
+            if SetWindowSubclass(hwnd, Some(context_menu_proc), SUBCLASS_ID, 0) != 0 {
+                PostMessageW(hwnd, WM_SHOW_MENU, 0, 0);
+            } else {
+                log::warn!("Could not hook the overlay window for its context menu");
+            }
+        }
+    }
+
+    /// The pressed-key style whose menu item is `id`.
+    pub fn highlight_for(&self, id: &MenuId) -> Option<KeyHighlight> {
+        self.highlight_items
+            .iter()
+            .find(|(_, item)| item.id() == id)
+            .map(|(style, _)| *style)
+    }
+
+    /// Check the item of `highlight` and uncheck the others.
+    pub fn set_key_highlight(&self, highlight: KeyHighlight) {
+        for (style, item) in &self.highlight_items {
+            item.set_checked(*style == highlight);
+        }
+    }
+}
+
+const SUBCLASS_ID: usize = 0x4B43;
+const WM_SHOW_MENU: u32 = WM_APP + 0x10;
+/// Posted after the menu closes, so it arrives after the clicked item's event.
+const WM_MENU_DONE: u32 = WM_APP + 0x11;
+
+// Everything here runs on the thread that owns the overlay window.
+thread_local! {
+    static CONTEXT_MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
+    static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    static JUST_CLOSED: Cell<bool> = const { Cell::new(false) };
+    /// The window that had the focus before the menu took it.
+    static PREVIOUS_FOCUS: Cell<isize> = const { Cell::new(0) };
+    static DONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the context menu has closed since the last call.
+pub fn take_context_menu_closed() -> bool {
+    JUST_CLOSED.take()
+}
+
+/// Leave the focus where it is after the menu (for an item that opens a window).
+pub fn keep_focus_after_menu() {
+    PREVIOUS_FOCUS.set(0);
+}
+
+/// Give the focus back to the window that had it before the context menu, if
+/// the overlay window `hwnd` still holds it (a click outside the menu has
+/// already focused another one).
+pub fn restore_focus_after_menu(hwnd: HWND) {
+    if !DONE.take() {
+        return;
+    }
+    let previous = PREVIOUS_FOCUS.take() as HWND;
+    // SAFETY: both calls accept any window handle, stale ones included.
+    unsafe {
+        if !previous.is_null() && previous != hwnd && GetForegroundWindow() == hwnd {
+            SetForegroundWindow(previous);
+        }
+    }
+}
+
+unsafe extern "system" fn context_menu_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        // Not while already open: showing it borrows the menu mutably.
+        WM_SHOW_MENU if !MENU_OPEN.get() => {
+            if let Some(menu) = CONTEXT_MENU.with(|m| m.borrow().clone()) {
+                MENU_OPEN.set(true);
+                PREVIOUS_FOCUS.set(GetForegroundWindow() as isize);
+                // Takes the focus (so that Esc or an outside click closes it)
+                // and returns once the menu is closed.
+                menu.show_context_menu_for_hwnd(hwnd as isize, None);
+                MENU_OPEN.set(false);
+                JUST_CLOSED.set(true);
+                PostMessageW(hwnd, WM_MENU_DONE, 0, 0);
+            }
+            0
+        }
+        WM_MENU_DONE => {
+            DONE.set(true);
+            0
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
     }
 }
 

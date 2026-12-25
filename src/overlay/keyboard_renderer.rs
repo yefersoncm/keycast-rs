@@ -22,7 +22,7 @@ use tiny_skia::{
 };
 
 use crate::battery::BatteryStatus;
-use crate::config::{sanitize_keyboard_scale, KeyLegends, ThemeConfig};
+use crate::config::{sanitize_keyboard_scale, KeyHighlight, KeyLegends, ThemeConfig};
 use crate::keyboard::{
     legend_face, ArrowDir, KeyDef, KeyIcon, KeyStyle, KeyboardLayout, LayoutFamily, LegendFace,
     ModSymbol, TextAlign, ISO_ENTER_NOTCH,
@@ -32,7 +32,7 @@ use super::renderer::{
     composite_mask, fill_round_rect, fill_round_rect_vgrad, rgba_with_opacity, round_rect_path,
     stroke_round_rect, Glyph,
 };
-use super::svg_icon::{self, SvgIcon};
+use super::svg_icon::{self, SvgIcon, SvgPaint, SvgShape};
 
 /// Active illumination state for one key in [`KeyboardLayout::keys`].
 #[derive(Debug, Clone, Copy)]
@@ -564,6 +564,149 @@ pub(super) fn cache_layout_glyphs(
     glyphs.ensure_text(font, 14.0 * BATTERY_UNIT * s, "0123456789%");
 }
 
+/// Which top-row indicators are on: the Easy-Switch channel LED (F1-F3) and
+/// the fn lock padlock on esc.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct KeyIndicators {
+    pub channel: Option<u8>,
+    pub fn_lock: bool,
+}
+
+/// The resting keycap of `key` without its legend: body, finger dish, F/J
+/// homing bar and lock-light dot. `shadow` adds the keywell drop shadow, left
+/// out when repainting a cap that already has it around.
+fn paint_resting_cap(
+    pixmap: &mut Pixmap,
+    metrics: &KeyboardMetrics,
+    key: &KeyDef,
+    theme: &ThemeConfig,
+    shadow: bool,
+) {
+    let s = metrics.scale;
+    let (x, y, w, h) = metrics.key_rect(key);
+
+    // Blend a touch of `theme.resting_bg` into the graphite keycaps so custom
+    // themes subtly tint the board while keeping the recognizable graphite look.
+    let cap_top = mix_rgba([60, 62, 68, 255], theme.resting_bg, 0.18);
+    let cap_bot = mix_rgba([48, 50, 55, 255], theme.resting_bg, 0.18);
+    let cap_border = mix_rgba([30, 31, 35, 240], theme.resting_border, 0.15);
+
+    let dim_top = [46, 48, 53, 235];
+    let dim_bot = [40, 42, 46, 235];
+    let dim_border = [34, 35, 39, 190];
+
+    if let (Some(keywell), Some(cap)) = (
+        metrics.key_path(key, 0.0, 0.9 * s),
+        metrics.key_path(key, 0.0, 0.0),
+    ) {
+        if key.is_illuminable() {
+            // Subtle keywell drop shadow.
+            if shadow {
+                fill_path(pixmap, &keywell, Color::from_rgba8(22, 23, 27, 175));
+            }
+            fill_path_vgrad(
+                pixmap,
+                &cap,
+                y,
+                y + h,
+                rgba_with_opacity(cap_top, 1.0),
+                rgba_with_opacity(cap_bot, 1.0),
+            );
+            stroke_path(
+                pixmap,
+                &cap,
+                (1.1 * s).max(0.8),
+                rgba_with_opacity(cap_border, 1.0),
+            );
+        } else {
+            // Attenuated style for firmware-only keys (`fn`, `F1`–`F5`).
+            fill_path_vgrad(
+                pixmap,
+                &cap,
+                y,
+                y + h,
+                rgba_with_opacity(dim_top, 1.0),
+                rgba_with_opacity(dim_bot, 1.0),
+            );
+            stroke_path(
+                pixmap,
+                &cap,
+                (0.9 * s).max(0.7),
+                rgba_with_opacity(dim_border, 1.0),
+            );
+        }
+    }
+
+    // Concave circular finger dish on 1u typing keys (the MX Keys Mini's
+    // spherical keycaps; generic keycaps are flat).
+    let has_dish = metrics.family == LayoutFamily::MxKeysMini
+        && matches!(
+            key.style,
+            KeyStyle::Alpha { .. } | KeyStyle::DualSymbol { dish: true }
+        );
+    if has_dish {
+        draw_finger_dish(pixmap, x + w * 0.5, y + h * 0.5, w.min(h) * 0.39, s);
+    }
+
+    // Tactile homing bar on F and J.
+    if matches!(key.style, KeyStyle::Alpha { homing: true }) {
+        let bar_w = 10.5 * s;
+        let bar_h = (1.6 * s).max(1.0);
+        fill_round_rect(
+            pixmap,
+            x + (w - bar_w) * 0.5,
+            y + h - 7.5 * s,
+            bar_w,
+            bar_h,
+            bar_h * 0.5,
+            Color::from_rgba8(145, 150, 160, 175),
+        );
+    }
+
+    // Caps Lock corner indicator dot.
+    if matches!(key.style, KeyStyle::Word { led_dot: true, .. }) {
+        fill_circle(
+            pixmap,
+            x + 6.5 * s,
+            y + 6.5 * s,
+            (1.6 * s).max(1.0),
+            Color::from_rgba8(120, 125, 134, 155),
+        );
+    }
+}
+
+fn resting_legend_color(key: &KeyDef, theme: &ThemeConfig, legends: KeyLegends) -> [u8; 4] {
+    // "As the keyboard looks" shows every legend at full strength.
+    if key.is_illuminable() || legends == KeyLegends::Real {
+        [theme.text[0], theme.text[1], theme.text[2], 232]
+    } else {
+        // Muted legend on never-illuminable keys (`fn`, `F1`–`F5`).
+        [theme.text[0], theme.text[1], theme.text[2], 92]
+    }
+}
+
+/// The Easy-Switch channel LED on F1-F3; the fn lock lights the padlock
+/// printed on esc (the keyboard has no LED for it).
+fn paint_key_indicator(
+    pixmap: &mut Pixmap,
+    metrics: &KeyboardMetrics,
+    key: &KeyDef,
+    indicators: KeyIndicators,
+) {
+    let Some(face) = top_row_face(metrics.family, key) else {
+        return;
+    };
+    let rect = metrics.key_rect(key);
+    let col = key.x.round() as u8;
+    if col == 0 && indicators.fn_lock {
+        face.draw_indicator_lit(pixmap, rect);
+    } else if indicators.channel == Some(col) {
+        if let Some((lx, ly, lr)) = face.led_in(rect) {
+            paint_channel_led(pixmap, lx, ly, lr);
+        }
+    }
+}
+
 /// Build the cached base [`Pixmap`] containing the graphite chassis and all resting keys.
 pub(super) fn build_base_pixmap(
     canvas_w: u32,
@@ -711,104 +854,8 @@ pub(super) fn build_base_pixmap(
     );
 
     // 3. Resting keycaps.
-    // Blend a touch of `theme.resting_bg` into the graphite keycaps so custom
-    // themes subtly tint the board while keeping the recognizable graphite look.
-    let cap_top = mix_rgba([60, 62, 68, 255], theme.resting_bg, 0.18);
-    let cap_bot = mix_rgba([48, 50, 55, 255], theme.resting_bg, 0.18);
-    let cap_border = mix_rgba([30, 31, 35, 240], theme.resting_border, 0.15);
-
-    let dim_top = [46, 48, 53, 235];
-    let dim_bot = [40, 42, 46, 235];
-    let dim_border = [34, 35, 39, 190];
-
     for key in layout.visible_keys(metrics.numpad) {
-        let (x, y, w, h) = metrics.key_rect(key);
-        let illuminable = key.is_illuminable();
-
-        if let (Some(shadow), Some(cap)) = (
-            metrics.key_path(key, 0.0, 0.9 * s),
-            metrics.key_path(key, 0.0, 0.0),
-        ) {
-            if illuminable {
-                // Subtle keywell drop shadow.
-                fill_path(&mut pixmap, &shadow, Color::from_rgba8(22, 23, 27, 175));
-                fill_path_vgrad(
-                    &mut pixmap,
-                    &cap,
-                    y,
-                    y + h,
-                    rgba_with_opacity(cap_top, 1.0),
-                    rgba_with_opacity(cap_bot, 1.0),
-                );
-                stroke_path(
-                    &mut pixmap,
-                    &cap,
-                    (1.1 * s).max(0.8),
-                    rgba_with_opacity(cap_border, 1.0),
-                );
-            } else {
-                // Attenuated style for firmware-only keys (`fn`, `F1`–`F5`).
-                fill_path_vgrad(
-                    &mut pixmap,
-                    &cap,
-                    y,
-                    y + h,
-                    rgba_with_opacity(dim_top, 1.0),
-                    rgba_with_opacity(dim_bot, 1.0),
-                );
-                stroke_path(
-                    &mut pixmap,
-                    &cap,
-                    (0.9 * s).max(0.7),
-                    rgba_with_opacity(dim_border, 1.0),
-                );
-            }
-        }
-
-        // Concave circular finger dish on 1u typing keys (the MX Keys Mini's
-        // spherical keycaps; generic keycaps are flat).
-        let has_dish = metrics.family == LayoutFamily::MxKeysMini
-            && matches!(
-                key.style,
-                KeyStyle::Alpha { .. } | KeyStyle::DualSymbol { dish: true }
-            );
-        if has_dish {
-            draw_finger_dish(&mut pixmap, x + w * 0.5, y + h * 0.5, w.min(h) * 0.39, s);
-        }
-
-        // Tactile homing bar on F and J.
-        if matches!(key.style, KeyStyle::Alpha { homing: true }) {
-            let bar_w = 10.5 * s;
-            let bar_h = (1.6 * s).max(1.0);
-            fill_round_rect(
-                &mut pixmap,
-                x + (w - bar_w) * 0.5,
-                y + h - 7.5 * s,
-                bar_w,
-                bar_h,
-                bar_h * 0.5,
-                Color::from_rgba8(145, 150, 160, 175),
-            );
-        }
-
-        // Caps Lock corner indicator dot.
-        if matches!(key.style, KeyStyle::Word { led_dot: true, .. }) {
-            fill_circle(
-                &mut pixmap,
-                x + 6.5 * s,
-                y + 6.5 * s,
-                (1.6 * s).max(1.0),
-                Color::from_rgba8(120, 125, 134, 155),
-            );
-        }
-
-        // "As the keyboard looks" shows every legend at full strength.
-        let legend_color = if illuminable || legends == KeyLegends::Real {
-            [theme.text[0], theme.text[1], theme.text[2], 232]
-        } else {
-            // Muted legend on never-illuminable keys (`fn`, `F1`–`F5`).
-            [theme.text[0], theme.text[1], theme.text[2], 92]
-        };
+        paint_resting_cap(&mut pixmap, metrics, key, theme, true);
         paint_key_legend(
             &mut pixmap,
             glyphs,
@@ -817,30 +864,48 @@ pub(super) fn build_base_pixmap(
             legends,
             metrics.legend_rect(key),
             s,
-            legend_color,
+            resting_legend_color(key, theme, legends),
             1.0,
         );
-
-        // Easy-Switch LED of the channel this computer is on (F1-F3).
-        // The Easy-Switch channel LED on F1-F3; the fn lock lights the
-        // padlock printed on esc (the keyboard has no LED for it).
-        if let Some(face) = top_row_face(metrics.family, key) {
-            let col = key.x.round() as u8;
-            if col == 0 && fn_lock {
-                face.draw_indicator_lit(&mut pixmap, (x, y, w, h));
-            } else if channel == Some(col) {
-                if let Some((lx, ly, lr)) = face.led_in((x, y, w, h)) {
-                    paint_channel_led(&mut pixmap, lx, ly, lr);
-                }
-            }
-        }
+        paint_key_indicator(
+            &mut pixmap,
+            metrics,
+            key,
+            KeyIndicators { channel, fn_lock },
+        );
     }
 
     Some(pixmap)
 }
 
-/// Overlay the active accent glow and bright legend for a single lit/fading key.
+/// Show a single lit/fading key as `highlight` says.
 pub(super) fn paint_lit_key(
+    pixmap: &mut Pixmap,
+    glyphs: &ScaledGlyphCache,
+    metrics: &KeyboardMetrics,
+    key: &KeyDef,
+    theme: &ThemeConfig,
+    legends: KeyLegends,
+    highlight: KeyHighlight,
+    indicators: KeyIndicators,
+    intensity: f32,
+) {
+    let intensity = intensity.clamp(0.0, 1.0);
+    if intensity <= 0.0 || !key.is_illuminable() {
+        return;
+    }
+    match highlight {
+        KeyHighlight::Fill => {
+            paint_fill_key(pixmap, glyphs, metrics, key, theme, legends, intensity)
+        }
+        KeyHighlight::Legend => paint_legend_key(
+            pixmap, glyphs, metrics, key, theme, legends, indicators, intensity,
+        ),
+    }
+}
+
+/// [`KeyHighlight::Fill`]: the accent glow and a bright legend over the key.
+fn paint_fill_key(
     pixmap: &mut Pixmap,
     glyphs: &ScaledGlyphCache,
     metrics: &KeyboardMetrics,
@@ -849,11 +914,6 @@ pub(super) fn paint_lit_key(
     legends: KeyLegends,
     intensity: f32,
 ) {
-    let intensity = intensity.clamp(0.0, 1.0);
-    if intensity <= 0.0 || !key.is_illuminable() {
-        return;
-    }
-
     let s = metrics.scale;
     let legends = metrics.effective_legends(legends);
     let (_, y, _, h) = metrics.key_rect(key);
@@ -912,63 +972,297 @@ pub(super) fn paint_lit_key(
     );
 }
 
-/// Paint the latest combination banner centered above the keyboard.
-pub(super) fn paint_combo_banner(
+/// Green of a pressed key's content: the Caps Lock LED's core and halo.
+const GREEN_CORE: (u8, u8, u8) = (110, 255, 150);
+const GREEN_HALO: (u8, u8, u8) = (60, 230, 110);
+
+/// [`KeyHighlight::Legend`]: paint the key fully
+/// lit over the resting image, then cross-fade the two by `intensity`, so the
+/// release fade goes straight from green back to the resting legend. Only the
+/// pixels around the key are touched.
+fn paint_legend_key(
+    pixmap: &mut Pixmap,
+    glyphs: &ScaledGlyphCache,
+    metrics: &KeyboardMetrics,
+    key: &KeyDef,
+    theme: &ThemeConfig,
+    legends: KeyLegends,
+    indicators: KeyIndicators,
+    intensity: f32,
+) {
+    let s = metrics.scale;
+    let legends = metrics.effective_legends(legends);
+    let (x, y, w, h) = metrics.key_rect(key);
+    // Glow blur radius, and the margin around the key that it needs.
+    let blur = ((2.0 * s).round() as usize).max(1);
+    let margin = (2 * blur + 2) as f32;
+    let (left, top) = ((x - margin).floor(), (y - margin).floor());
+    let layer_w = (w + 2.0 * margin).ceil() as usize + 1;
+    let layer_h = (h + 2.0 * margin).ceil() as usize + 1;
+    let Some(mut layer) = Pixmap::new(layer_w as u32, layer_h as u32) else {
+        return;
+    };
+    let (left_px, top_px) = (left as i32, top as i32);
+
+    // What is under the key now, to fade from.
+    let (canvas_w, canvas_h) = (pixmap.width() as i32, pixmap.height() as i32);
+    let columns =
+        left_px.clamp(0, canvas_w) as usize..(left_px + layer_w as i32).clamp(0, canvas_w) as usize;
+    let rows =
+        top_px.clamp(0, canvas_h) as usize..(top_px + layer_h as i32).clamp(0, canvas_h) as usize;
+    let row_bytes = |row: usize| {
+        let start = row * canvas_w as usize;
+        (start + columns.start) * 4..(start + columns.end) * 4
+    };
+    let mut before = Vec::new();
+    if intensity < 1.0 {
+        for row in rows.clone() {
+            before.extend_from_slice(&pixmap.data()[row_bytes(row)]);
+        }
+    }
+
+    // 1. The keycap without its legend.
+    paint_resting_cap(pixmap, metrics, key, theme, false);
+    // Parts of a top-row face that are not its legend stay as they are: the
+    // LED's dark dot and the fn lock padlock (green only means "locked").
+    let face = top_row_face(metrics.family, key);
+    if let Some(face) = face {
+        face.draw_shapes_where(
+            pixmap,
+            metrics.legend_rect(key),
+            resting_legend_color(key, theme, legends),
+            1.0,
+            |shape| !is_legend_shape(shape),
+        );
+    }
+
+    // 2. The legend alone, on a layer: only its coverage is used, so whatever
+    // colors it is drawn with, it ends up green.
+    let (lx, ly, lw, lh) = metrics.legend_rect(key);
+    let local = (lx - left, ly - top, lw, lh);
+    let ink = [255, 255, 255, 255];
+    if let Some(face) = face {
+        face.draw_shapes_where(&mut layer, local, ink, 1.0, is_legend_shape);
+        paint_face_texts(&mut layer, glyphs, face, local, ink, 1.0);
+    } else {
+        paint_key_legend(
+            &mut layer,
+            glyphs,
+            metrics.family,
+            key,
+            legends,
+            local,
+            s,
+            ink,
+            1.0,
+        );
+    }
+    // A blank key (the space bar) shows a short bar so the press is visible.
+    if layer.pixels().iter().all(|p| p.alpha() == 0) {
+        let bar_w = (26.0 * s).min(w * 0.6);
+        let bar_h = (2.8 * s).max(2.0);
+        fill_round_rect(
+            &mut layer,
+            x - left + (w - bar_w) * 0.5,
+            y - top + (h - bar_h) * 0.5,
+            bar_w,
+            bar_h,
+            bar_h * 0.5,
+            Color::WHITE,
+        );
+    }
+    // Coverage is strengthened so thin or dimmed strokes (`~`, `` ` ``) still
+    // read as green.
+    let mask: Vec<u8> = layer
+        .pixels()
+        .iter()
+        .map(|p| (f32::from(p.alpha()) * 1.4).min(255.0) as u8)
+        .collect();
+
+    // 3. Soft glow, then the content itself. Only the box around the content
+    // is blurred, which is much smaller than a wide key.
+    let Some((mask, box_x, box_y, box_w, box_h)) = crop_mask(&mask, layer_w, 2 * blur + 2) else {
+        return;
+    };
+    let glow = glow_mask(&mask, box_w, box_h, blur);
+    for (coverage, (r, g, b)) in [(&glow, GREEN_HALO), (&mask, GREEN_CORE)] {
+        composite_mask(
+            pixmap,
+            coverage,
+            box_w,
+            box_h,
+            left_px + box_x as i32,
+            top_px + box_y as i32,
+            (r, g, b),
+            1.0,
+        );
+    }
+    paint_key_indicator(pixmap, metrics, key, indicators);
+
+    if intensity < 1.0 {
+        let mut old = before.iter();
+        for row in rows {
+            for (new, &old) in pixmap.data_mut()[row_bytes(row)].iter_mut().zip(&mut old) {
+                *new =
+                    (f32::from(old) + (f32::from(*new) - f32::from(old)) * intensity).round() as u8;
+            }
+        }
+    }
+}
+
+/// Whether a top-row face shape is part of the legend (drawn in the legend
+/// color), not an indicator or a fixed-color detail.
+fn is_legend_shape(shape: &SvgShape) -> bool {
+    !shape.indicator && (shape.fill == SvgPaint::Current || shape.stroke == SvgPaint::Current)
+}
+
+/// The part of a `w`-wide coverage mask that is not empty, grown by `pad`
+/// pixels: `(coverage, x, y, width, height)`.
+fn crop_mask(mask: &[u8], w: usize, pad: usize) -> Option<(Vec<u8>, usize, usize, usize, usize)> {
+    let h = mask.len() / w;
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (i, _) in mask.iter().enumerate().filter(|(_, &v)| v > 0) {
+        (x0, y0) = (x0.min(i % w), y0.min(i / w));
+        (x1, y1) = (x1.max(i % w + 1), y1.max(i / w + 1));
+    }
+    if x1 == 0 {
+        return None;
+    }
+    let (x0, y0) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
+    let (x1, y1) = ((x1 + pad).min(w), (y1 + pad).min(h));
+    let cropped = (y0..y1)
+        .flat_map(|y| mask[y * w + x0..y * w + x1].iter().copied())
+        .collect();
+    Some((cropped, x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The glow around a coverage mask: the mask widened by one pixel (so that
+/// dots and thin strokes glow too), then two box blurs of radius `r`,
+/// strengthened.
+fn glow_mask(mask: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let mut a: Vec<u32> = (0..mask.len())
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let columns = x.saturating_sub(1)..(x + 2).min(w);
+            let widest = (y.saturating_sub(1)..(y + 2).min(h))
+                .flat_map(|row| mask[row * w + columns.start..row * w + columns.end].iter())
+                .max();
+            u32::from(widest.copied().unwrap_or(0)) << 8
+        })
+        .collect();
+    let mut b = vec![0; a.len()];
+    for _ in 0..2 {
+        // Horizontal into `b`, then vertical back into `a`.
+        for y in 0..h {
+            box_blur_line(&a, &mut b, y * w, 1, w, r);
+        }
+        for x in 0..w {
+            box_blur_line(&b, &mut a, x, w, h, r);
+        }
+    }
+    a.iter()
+        .map(|&v| (v as f32 / 256.0 * 1.15).min(130.0).round() as u8)
+        .collect()
+}
+
+/// Box blur of the `len` values at `start`, `start + step`, ... (zero beyond
+/// the ends), keeping a running sum.
+fn box_blur_line(src: &[u32], dst: &mut [u32], start: usize, step: usize, len: usize, r: usize) {
+    let at = |i: usize| src[start + i * step];
+    let window = (2 * r + 1) as u32;
+    let mut sum: u32 = (0..r.min(len)).map(at).sum();
+    for i in 0..len {
+        if i + r < len {
+            sum += at(i + r);
+        }
+        if i > r {
+            sum -= at(i - r - 1);
+        }
+        dst[start + i * step] = sum / window;
+    }
+}
+
+/// Paint the latest combination banners in a row centered above the keyboard,
+/// oldest on the left. Those that do not fit are left out, oldest first; the
+/// newest is always shown.
+pub(super) fn paint_combo_banners(
     pixmap: &mut Pixmap,
     glyphs: &mut ScaledGlyphCache,
     font: &Font,
     metrics: &KeyboardMetrics,
     theme: &ThemeConfig,
-    banner: ComboBanner<'_>,
+    banners: &[ComboBanner<'_>],
 ) {
-    let opacity = banner.opacity.clamp(0.0, 1.0);
-    if opacity <= 0.0 || banner.text.is_empty() || metrics.combo_strip_h <= 0.0 {
+    if metrics.combo_strip_h <= 0.0 {
         return;
     }
 
     let s = metrics.scale;
     let font_px = 18.5 * s;
-    let size_key = glyphs.ensure_text(font, font_px, banner.text);
-    let text_w = glyphs.measure(size_key, banner.text);
-
     let pad_x = 16.0 * s;
     let pill_h = (33.0 * s).min(metrics.combo_strip_h - 4.0 * s).max(16.0);
     let max_w = (metrics.chassis_w - 8.0 * s).max(40.0);
-    let pill_w = (text_w + 2.0 * pad_x).clamp(52.0 * s, max_w);
-    let pill_x = metrics.chassis_x + (metrics.chassis_w - pill_w) * 0.5;
+    let gap = 6.0 * s;
+
+    // `(banner, glyph size, pill width)`, newest first while they fit.
+    let mut row = Vec::new();
+    let mut row_w = 0.0;
+    for banner in banners.iter().rev() {
+        if banner.opacity <= 0.0 || banner.text.is_empty() {
+            continue;
+        }
+        let size_key = glyphs.ensure_text(font, font_px, banner.text);
+        let text_w = glyphs.measure(size_key, banner.text);
+        let pill_w = (text_w + 2.0 * pad_x).clamp(52.0 * s, max_w);
+        let grown = if row.is_empty() {
+            pill_w
+        } else {
+            row_w + gap + pill_w
+        };
+        if !row.is_empty() && grown > max_w {
+            break;
+        }
+        row_w = grown;
+        row.push((banner, size_key, pill_w));
+    }
+
+    let mut pill_x = metrics.chassis_x + (metrics.chassis_w - row_w) * 0.5;
     let pill_y = metrics.outer_pad + (metrics.combo_strip_h - pill_h) * 0.5 - 1.0 * s;
     let pill_r = (9.0 * s).min(pill_h * 0.5);
 
-    fill_round_rect(
-        pixmap,
-        pill_x,
-        pill_y,
-        pill_w,
-        pill_h,
-        pill_r,
-        rgba_with_opacity(theme.lit_bg, opacity),
-    );
-    stroke_round_rect(
-        pixmap,
-        pill_x,
-        pill_y,
-        pill_w,
-        pill_h,
-        pill_r,
-        (1.6 * s).max(1.0),
-        rgba_with_opacity(theme.lit_border, opacity),
-    );
-
-    glyphs.draw_aligned(
-        pixmap,
-        size_key,
-        banner.text,
-        pill_x + pill_w * 0.5,
-        pill_y + pill_h * 0.5,
-        TextAlign::Center,
-        theme.text,
-        opacity,
-    );
+    for &(banner, size_key, pill_w) in row.iter().rev() {
+        let opacity = banner.opacity.clamp(0.0, 1.0);
+        fill_round_rect(
+            pixmap,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            pill_r,
+            rgba_with_opacity(theme.lit_bg, opacity),
+        );
+        stroke_round_rect(
+            pixmap,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            pill_r,
+            (1.6 * s).max(1.0),
+            rgba_with_opacity(theme.lit_border, opacity),
+        );
+        glyphs.draw_aligned(
+            pixmap,
+            size_key,
+            banner.text,
+            pill_x + pill_w * 0.5,
+            pill_y + pill_h * 0.5,
+            TextAlign::Center,
+            theme.text,
+            opacity,
+        );
+        pill_x += pill_w + gap;
+    }
 }
 
 /// Paint the centered instructional coordinate badge over the keyboard while in
@@ -1046,12 +1340,7 @@ fn paint_key_legend(
     // Top row: the faces traced from the keyboard photo.
     if let Some(face) = top_row_face(family, key) {
         face.draw_shapes(pixmap, rect, rgba, opacity);
-        for (t, tx, ty, px) in face.texts_in(rect) {
-            if let Some(color) = svg_icon::text_rgba(t, rgba) {
-                let k = ScaledGlyphCache::quantize_size(px);
-                glyphs.draw_at_baseline(pixmap, k, &t.text, tx, ty, t.anchor, color, opacity);
-            }
-        }
+        paint_face_texts(pixmap, glyphs, face, rect, rgba, opacity);
         return;
     }
 
@@ -1284,6 +1573,23 @@ fn paint_key_legend(
         KeyStyle::Space => {}
         KeyStyle::Arrow { dir } => {
             draw_arrow_triangle(pixmap, cx, cy, 3.8 * s, dir, icon_color);
+        }
+    }
+}
+
+/// The `<text>` legends of a top-row face.
+fn paint_face_texts(
+    pixmap: &mut Pixmap,
+    glyphs: &ScaledGlyphCache,
+    face: &SvgIcon,
+    rect: (f32, f32, f32, f32),
+    rgba: [u8; 4],
+    opacity: f32,
+) {
+    for (t, tx, ty, px) in face.texts_in(rect) {
+        if let Some(color) = svg_icon::text_rgba(t, rgba) {
+            let k = ScaledGlyphCache::quantize_size(px);
+            glyphs.draw_at_baseline(pixmap, k, &t.text, tx, ty, t.anchor, color, opacity);
         }
     }
 }

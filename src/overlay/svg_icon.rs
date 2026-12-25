@@ -104,9 +104,21 @@ impl SvgIcon {
         color: [u8; 4],
         opacity: f32,
     ) {
+        self.draw_shapes_where(pixmap, rect, color, opacity, |_| true);
+    }
+
+    /// [`Self::draw_shapes`] limited to the shapes `keep` accepts.
+    pub fn draw_shapes_where(
+        &self,
+        pixmap: &mut Pixmap,
+        rect: (f32, f32, f32, f32),
+        color: [u8; 4],
+        opacity: f32,
+        keep: impl Fn(&SvgShape) -> bool,
+    ) {
         let (k, ox, oy) = self.transform_for(rect);
         let ts = Transform::from_row(k, 0.0, 0.0, k, ox, oy);
-        for shape in &self.shapes {
+        for shape in self.shapes.iter().filter(|s| keep(s)) {
             let alpha = opacity * shape.opacity;
             let fill = resolve(shape.fill, color, alpha);
             let stroke = resolve(shape.stroke, color, alpha);

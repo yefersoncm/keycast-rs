@@ -28,7 +28,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::MenuEvent;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
@@ -36,14 +36,15 @@ use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::config::{
-    sanitize_keyboard_scale, Anchor, DisplayMode, HotkeysConfig, KeyLegends, OverlayConfig,
+    sanitize_keyboard_max_keys, sanitize_keyboard_scale, Anchor, DisplayMode, HotkeysConfig,
+    KeyHighlight, KeyLegends, OverlayConfig,
 };
 use crate::events::{KeyId, LabelOptions, Modifiers, RenderCommand};
 use crate::filter::Filter;
 use crate::hotkeys;
 use crate::monitors;
 use crate::telemetry::Telemetry;
-use crate::ui::tray::Tray;
+use crate::ui::tray::{self, Tray};
 
 use keyboard_renderer::{ComboBanner, KeyboardMetrics, LitKey, LockLeds};
 use renderer::{DrawItem, Renderer};
@@ -164,13 +165,142 @@ struct KbKeyEntry {
     state: KeyState,
 }
 
-/// Combination label shown above the on-screen keyboard.
-struct KbCombo {
+/// Add a press to a row of keycaps, keeping at most `max` (the oldest drop):
+/// auto-repeat adds nothing, a rapid re-tap counts "×N" (`count_taps`) and a
+/// chord in progress grows in place (`coalesce_modifiers`). Returns `true` if
+/// the row changed.
+fn push_keycap(
+    keycaps: &mut VecDeque<Keycap>,
+    config: &OverlayConfig,
+    max: usize,
+    key_id: KeyId,
     text: String,
     born: Instant,
-    /// `None` while at least one key on the keyboard remains held; `Some(at)`
-    /// once all held keys are released (or immediately if no mapped key is held).
-    released_at: Option<Instant>,
+    mods: Modifiers,
+) -> bool {
+    // Already held? It's auto-repeat — ignore.
+    if keycaps
+        .iter()
+        .any(|k| k.key_id == key_id && matches!(k.state, KeyState::Held))
+    {
+        return false;
+    }
+
+    // Rapid re-tap: coalesce only with the *most recent* keycap, and only if
+    // it's the same key. Pressing any other key makes it no longer the most
+    // recent, so the counter naturally resets — taps must be consecutive.
+    if config.count_taps {
+        if let Some(k) = keycaps.back_mut() {
+            if k.key_id == key_id {
+                if let KeyState::Released { at } = k.state {
+                    if born.saturating_duration_since(at) < TAP_WINDOW {
+                        k.repeats += 1;
+                        k.state = KeyState::Held;
+                        k.born = born;
+                        k.text = text; // refresh in case case/modifiers changed
+                        k.had_modifiers = mods.any();
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Modifier coalescing: if a chord is being built up (last keycap is
+    // still held and was pressed with modifiers, or this press itself is
+    // happening with modifiers held), absorb this press into that keycap
+    // so the chord grows in place instead of stacking new keycaps.
+    if config.coalesce_modifiers {
+        if let Some(k) = keycaps.back_mut() {
+            if matches!(k.state, KeyState::Held) && (k.had_modifiers || mods.any()) {
+                k.key_id = key_id;
+                k.text = text;
+                k.born = born;
+                k.repeats = 1;
+                k.had_modifiers = mods.any();
+                return true;
+            }
+        }
+    }
+
+    keycaps.push_back(Keycap {
+        key_id,
+        text,
+        born,
+        state: KeyState::Held,
+        repeats: 1,
+        had_modifiers: mods.any(),
+    });
+    trim_front(keycaps, max);
+    true
+}
+
+/// Drop the oldest entries beyond `max`.
+fn trim_front(keycaps: &mut VecDeque<Keycap>, max: usize) {
+    while keycaps.len() > max {
+        keycaps.pop_front();
+    }
+}
+
+/// Release the held entry of `key_id` (all held `VK 0xFF` ones for a release
+/// without scan code). Returns `true` if any changed.
+fn release_keycap(keycaps: &mut VecDeque<Keycap>, key_id: KeyId, at: Instant) -> bool {
+    if let Some(kc) = keycaps
+        .iter_mut()
+        .rev()
+        .find(|k| k.key_id == key_id && matches!(k.state, KeyState::Held))
+    {
+        kc.state = KeyState::Released { at };
+        true
+    } else if key_id == (0xFF, 0) {
+        let mut changed = false;
+        for kc in keycaps
+            .iter_mut()
+            .filter(|k| k.key_id.0 == 0xFF && matches!(k.state, KeyState::Held))
+        {
+            kc.state = KeyState::Released { at };
+            changed = true;
+        }
+        changed
+    } else {
+        false
+    }
+}
+
+/// Auto-release the entries held longer than [`MAX_HELD`].
+fn release_stuck(keycaps: &mut VecDeque<Keycap>, now: Instant) -> bool {
+    let mut changed = false;
+    for kc in keycaps.iter_mut() {
+        if matches!(kc.state, KeyState::Held) && now.saturating_duration_since(kc.born) >= MAX_HELD
+        {
+            kc.state = KeyState::Released { at: now };
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Drop the entries whose dwell and fade-out are over.
+fn drop_expired(
+    keycaps: &mut VecDeque<Keycap>,
+    now: Instant,
+    duration: Duration,
+    fade_out: Duration,
+) -> bool {
+    let before = keycaps.len();
+    keycaps.retain(|kc| match release_effective(kc, duration) {
+        Some(release) => now < release + fade_out,
+        None => true,
+    });
+    keycaps.len() != before
+}
+
+/// Push an entry's timestamps `delta` later (time it spent frozen by a drag).
+fn delay_keycap(kc: &mut Keycap, delta: Duration) {
+    kc.born = kc.born.checked_add(delta).unwrap_or(kc.born);
+    if let KeyState::Released { at } = &mut kc.state {
+        *at = at.checked_add(delta).unwrap_or(*at);
+    }
 }
 
 /// Create the overlay and run the winit event loop. Blocks until the loop exits.
@@ -207,7 +337,10 @@ struct OverlayApp {
     /// Illuminated (held or fading) keys in [`DisplayMode::Keyboard`].
     kb_keys: HashMap<KeyId, KbKeyEntry>,
     /// Optional combination banner above the keyboard in [`DisplayMode::Keyboard`].
-    kb_combo: Option<KbCombo>,
+    /// Labels of the banner above the on-screen keyboard, oldest first, at
+    /// most `keyboard_max_keys`. With one, it counts as held while any key of
+    /// the keyboard is; with more, each entry follows its own key.
+    kb_combo: VecDeque<Keycap>,
     /// Caps Lock toggle state, mirrored by the keyboard's Caps Lock LED.
     caps_on: bool,
     /// Num Lock and Scroll Lock toggle states, for the generic keyboards' LEDs.
@@ -335,7 +468,7 @@ impl OverlayApp {
             renderer: None,
             keycaps: VecDeque::new(),
             kb_keys: HashMap::new(),
-            kb_combo: None,
+            kb_combo: VecDeque::new(),
             caps_on: false,
             num_on: false,
             scroll_on: false,
@@ -439,6 +572,29 @@ impl OverlayApp {
         }
     }
 
+    /// Switch how the keyboard shows a pressed key (from the tray), redraw and
+    /// save the choice, keeping the tray's checks in step.
+    fn set_key_highlight(&mut self, highlight: KeyHighlight) {
+        if self.config.keyboard_highlight != highlight {
+            self.config.keyboard_highlight = highlight;
+            self.last_empty = false;
+            self.request_redraw();
+            match crate::config::Config::load_or_default() {
+                Ok(mut cfg) => {
+                    cfg.overlay.keyboard_highlight = highlight;
+                    if let Err(e) = cfg.save() {
+                        log::error!("Failed to save key highlight: {e}");
+                    }
+                }
+                Err(e) => log::error!("Failed to load config to save key highlight: {e}"),
+            }
+        }
+        // Also after a click on the item already checked, which muda unchecked.
+        if let Some(tray) = &self.tray {
+            tray.set_key_highlight(highlight);
+        }
+    }
+
     /// Drain tray menu clicks and act on them. Polled each loop turn; clicks
     /// arrive as messages on this thread, so the winit pump wakes us to handle
     /// them here alongside the drag polling.
@@ -466,6 +622,8 @@ impl OverlayApp {
                 log::info!("Tray: Salir");
                 event_loop.exit();
             } else if id == settings_id {
+                // The settings window must be able to come to the front.
+                tray::keep_focus_after_menu();
                 self.open_settings();
             } else if id == edit_position_id {
                 self.enter_edit_mode();
@@ -475,6 +633,9 @@ impl OverlayApp {
             } else if id == keyboard_mode_id {
                 log::info!("Tray: Teclado");
                 self.set_display_mode(DisplayMode::Keyboard);
+            } else if let Some(highlight) = self.tray.as_ref().and_then(|t| t.highlight_for(&id)) {
+                log::info!("Tray: Al pulsar una tecla = {}", highlight.label());
+                self.set_key_highlight(highlight);
             } else if id == show_keys_id {
                 // muda already flipped the checkmark, so this is the new state:
                 // checked = showing keys, hence paused = !checked.
@@ -639,6 +800,7 @@ impl OverlayApp {
         let old_view = keyboard_view(&self.config);
         let old_view = (old_view.0.id, old_view.1);
         let old_font = self.config.font_size;
+        let old_highlight = self.config.keyboard_highlight;
         let old_click_through = self.effective_click_through();
         let old_size = (self.canvas_w, self.canvas_h);
 
@@ -658,9 +820,18 @@ impl OverlayApp {
                 tray.set_display_mode(self.config.display_mode);
             }
         }
-        if !self.config.keyboard_show_combo {
-            self.kb_combo = None;
+        if self.config.keyboard_highlight != old_highlight {
+            if let Some(tray) = &self.tray {
+                tray.set_key_highlight(self.config.keyboard_highlight);
+            }
         }
+        if !self.config.keyboard_show_combo {
+            self.kb_combo.clear();
+        }
+        trim_front(
+            &mut self.kb_combo,
+            sanitize_keyboard_max_keys(self.config.keyboard_max_keys),
+        );
 
         // Push label and mode options to the logic thread (live; no restart).
         self.label_opts.set(
@@ -841,7 +1012,7 @@ impl OverlayApp {
     fn clear_active_keys(&mut self) {
         self.keycaps.clear();
         self.kb_keys.clear();
-        self.kb_combo = None;
+        self.kb_combo.clear();
     }
 
     /// Whether the overlay window should have `WS_EX_TRANSPARENT` enabled.
@@ -861,68 +1032,18 @@ impl OverlayApp {
         mods: Modifiers,
     ) -> bool {
         if self.config.display_mode == DisplayMode::Keyboard {
-            return self.press_keyboard(key_id, phys, text, born);
+            return self.press_keyboard(key_id, phys, text, born, mods);
         }
 
-        // Already held? It's auto-repeat — ignore.
-        if self
-            .keycaps
-            .iter()
-            .any(|k| k.key_id == key_id && matches!(k.state, KeyState::Held))
-        {
-            return false;
-        }
-
-        // Rapid re-tap: coalesce only with the *most recent* keycap, and only if
-        // it's the same key. Pressing any other key makes it no longer the most
-        // recent, so the counter naturally resets — taps must be consecutive.
-        if self.config.count_taps {
-            if let Some(k) = self.keycaps.back_mut() {
-                if k.key_id == key_id {
-                    if let KeyState::Released { at } = k.state {
-                        if born.saturating_duration_since(at) < TAP_WINDOW {
-                            k.repeats += 1;
-                            k.state = KeyState::Held;
-                            k.born = born;
-                            k.text = text; // refresh in case case/modifiers changed
-                            k.had_modifiers = mods.any();
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Modifier coalescing: if a chord is being built up (last keycap is
-        // still held and was pressed with modifiers, or this press itself is
-        // happening with modifiers held), absorb this press into that keycap
-        // so the chord grows in place instead of stacking new keycaps.
-        if self.config.coalesce_modifiers {
-            if let Some(k) = self.keycaps.back_mut() {
-                if matches!(k.state, KeyState::Held) && (k.had_modifiers || mods.any()) {
-                    k.key_id = key_id;
-                    k.text = text;
-                    k.born = born;
-                    k.repeats = 1;
-                    k.had_modifiers = mods.any();
-                    return true;
-                }
-            }
-        }
-
-        self.keycaps.push_back(Keycap {
+        push_keycap(
+            &mut self.keycaps,
+            &self.config,
+            self.config.max_keys.max(1),
             key_id,
             text,
             born,
-            state: KeyState::Held,
-            repeats: 1,
-            had_modifiers: mods.any(),
-        });
-        let max = self.config.max_keys.max(1);
-        while self.keycaps.len() > max {
-            self.keycaps.pop_front();
-        }
-        true
+            mods,
+        )
     }
 
     /// Handle a key press in [`DisplayMode::Keyboard`]. Illuminates the mapped
@@ -935,6 +1056,7 @@ impl OverlayApp {
         phys: Option<KeyId>,
         text: String,
         born: Instant,
+        mods: Modifiers,
     ) -> bool {
         // The keyboard may have changed with this key (Win+Space, another
         // window's language), and a keypad key reveals the keypad.
@@ -988,16 +1110,35 @@ impl OverlayApp {
             && !text.is_empty()
             && (self.config.show_modifiers_alone || !crate::app::is_modifier_vk(key_id.0))
         {
-            let any_held = self
-                .kb_keys
-                .values()
-                .any(|e| matches!(e.state, KeyState::Held));
-            self.kb_combo = Some(KbCombo {
-                text,
-                born,
-                released_at: if any_held { None } else { Some(born) },
-            });
-            changed = true;
+            let max = sanitize_keyboard_max_keys(self.config.keyboard_max_keys);
+            if max > 1 {
+                changed |= push_keycap(
+                    &mut self.kb_combo,
+                    &self.config,
+                    max,
+                    key_id,
+                    text,
+                    born,
+                    mods,
+                );
+            } else {
+                // One entry: the latest press simply replaces it.
+                let state = if self.any_kb_key_held() {
+                    KeyState::Held
+                } else {
+                    KeyState::Released { at: born }
+                };
+                self.kb_combo.clear();
+                self.kb_combo.push_back(Keycap {
+                    key_id,
+                    text,
+                    born,
+                    state,
+                    repeats: 1,
+                    had_modifiers: mods.any(),
+                });
+                changed = true;
+            }
         }
 
         changed
@@ -1011,28 +1152,7 @@ impl OverlayApp {
             return self.release_keyboard(key_id, at);
         }
 
-        if let Some(kc) = self
-            .keycaps
-            .iter_mut()
-            .rev()
-            .find(|k| k.key_id == key_id && matches!(k.state, KeyState::Held))
-        {
-            kc.state = KeyState::Released { at };
-            true
-        } else if key_id == (0xFF, 0) {
-            let mut changed = false;
-            for kc in self
-                .keycaps
-                .iter_mut()
-                .filter(|k| k.key_id.0 == 0xFF && matches!(k.state, KeyState::Held))
-            {
-                kc.state = KeyState::Released { at };
-                changed = true;
-            }
-            changed
-        } else {
-            false
-        }
+        release_keycap(&mut self.keycaps, key_id, at)
     }
 
     /// Handle a key release in [`DisplayMode::Keyboard`].
@@ -1058,20 +1178,30 @@ impl OverlayApp {
             }
         }
 
-        if changed {
-            let any_held = self
-                .kb_keys
-                .values()
-                .any(|e| matches!(e.state, KeyState::Held));
-            if !any_held {
-                if let Some(combo) = self.kb_combo.as_mut() {
-                    if combo.released_at.is_none() {
-                        combo.released_at = Some(at);
-                    }
-                }
-            }
+        if sanitize_keyboard_max_keys(self.config.keyboard_max_keys) > 1 {
+            changed |= release_keycap(&mut self.kb_combo, key_id, at);
+        } else if changed && !self.any_kb_key_held() {
+            self.release_banner(at);
         }
 
+        changed
+    }
+
+    fn any_kb_key_held(&self) -> bool {
+        self.kb_keys
+            .values()
+            .any(|e| matches!(e.state, KeyState::Held))
+    }
+
+    /// Release every held entry of the banner.
+    fn release_banner(&mut self, at: Instant) -> bool {
+        let mut changed = false;
+        for entry in self.kb_combo.iter_mut() {
+            if matches!(entry.state, KeyState::Held) {
+                entry.state = KeyState::Released { at };
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -1082,26 +1212,11 @@ impl OverlayApp {
         let mut changed = false;
 
         // 1. Loose-keycaps mode state.
-        for kc in self.keycaps.iter_mut() {
-            if matches!(kc.state, KeyState::Held)
-                && now.saturating_duration_since(kc.born) >= MAX_HELD
-            {
-                kc.state = KeyState::Released { at: now };
-                changed = true;
-            }
-        }
+        changed |= release_stuck(&mut self.keycaps, now);
         if !self.config.keep_until_pushed {
             let duration = Duration::from_millis(self.config.duration_ms);
             let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
-            let before = self.keycaps.len();
-            self.keycaps
-                .retain(|kc| match release_effective(kc, duration) {
-                    Some(release) => now < release + fade_out,
-                    None => true,
-                });
-            if self.keycaps.len() != before {
-                changed = true;
-            }
+            changed |= drop_expired(&mut self.keycaps, now, duration, fade_out);
         }
 
         // 2. Keyboard mode state.
@@ -1123,26 +1238,20 @@ impl OverlayApp {
         }
 
         if !self.config.keyboard_show_combo {
-            if self.kb_combo.take().is_some() {
-                changed = true;
+            changed |= !self.kb_combo.is_empty();
+            self.kb_combo.clear();
+        } else {
+            // Always, or a stuck entry would keep scheduling a wake in the past.
+            changed |= release_stuck(&mut self.kb_combo, now);
+            if sanitize_keyboard_max_keys(self.config.keyboard_max_keys) == 1
+                && !self.any_kb_key_held()
+            {
+                changed |= self.release_banner(now);
             }
-        } else if let Some(combo) = self.kb_combo.as_mut() {
-            let any_held = self
-                .kb_keys
-                .values()
-                .any(|e| matches!(e.state, KeyState::Held));
-            if combo.released_at.is_none() && !any_held {
-                combo.released_at = Some(now);
-                changed = true;
-            }
-            if let Some(rel) = combo.released_at {
+            if !self.config.keep_until_pushed {
                 let duration = Duration::from_millis(self.config.duration_ms);
                 let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
-                let eff_rel = rel.max(combo.born + duration);
-                if !self.config.keep_until_pushed && now >= eff_rel + fade_out {
-                    self.kb_combo = None;
-                    changed = true;
-                }
+                changed |= drop_expired(&mut self.kb_combo, now, duration, fade_out);
             }
         }
 
@@ -1196,13 +1305,14 @@ impl OverlayApp {
                     &[],
                     LockLeds::default(),
                     self.config.keyboard_legends,
+                    self.config.keyboard_highlight,
                     self.battery,
                     self.channel,
                     self.fn_lock == Some(true),
                     self.battery_percent_until
                         .is_some_and(|t| Instant::now() < t),
                     self.grip_hot,
-                    None,
+                    &[],
                     Some(&plate),
                 );
                 // SAFETY: pixmap matches the layered window's dimensions.
@@ -1230,27 +1340,18 @@ impl OverlayApp {
                 }
             }
 
-            let duration = Duration::from_millis(self.config.duration_ms);
-            let fade_out = Duration::from_millis(self.config.fade_out_ms as u64);
-            // In Mac legends the banner names modifiers as the Mac legends on
-            // the same physical keys do.
-            let mac_text = if self.config.keyboard_legends == KeyLegends::Mac {
-                self.kb_combo.as_ref().map(|c| mac_combo_text(&c.text))
+            let banners = if self.config.keyboard_show_combo {
+                banner_labels(&self.kb_combo, &self.config, now)
             } else {
-                None
+                Vec::new()
             };
-            let combo = if self.config.keyboard_show_combo {
-                self.kb_combo.as_ref().and_then(|c| {
-                    let opacity =
-                        kb_combo_opacity(c, now, duration, fade_out, self.config.keep_until_pushed);
-                    (opacity > 0.0).then_some(ComboBanner {
-                        text: mac_text.as_deref().unwrap_or(&c.text),
-                        opacity,
-                    })
+            let combo: Vec<ComboBanner> = banners
+                .iter()
+                .map(|(text, opacity)| ComboBanner {
+                    text,
+                    opacity: *opacity,
                 })
-            } else {
-                None
-            };
+                .collect();
 
             let _ = renderer.render_keyboard(
                 layout,
@@ -1261,13 +1362,14 @@ impl OverlayApp {
                 &lit_keys,
                 locks,
                 self.config.keyboard_legends,
+                self.config.keyboard_highlight,
                 self.battery,
                 self.channel,
                 self.fn_lock == Some(true),
                 self.battery_percent_until
                     .is_some_and(|t| Instant::now() < t),
                 self.grip_hot,
-                combo,
+                &combo,
                 None,
             );
             let pixmap = if self.kb_minimized {
@@ -1283,7 +1385,7 @@ impl OverlayApp {
             };
             // SAFETY: pixmap matches the layered window's dimensions.
             unsafe { layered.present(pixmap, self.config.x, self.config.y) };
-            self.last_empty = self.kb_keys.is_empty() && self.kb_combo.is_none();
+            self.last_empty = self.kb_keys.is_empty() && self.kb_combo.is_empty();
             return;
         }
 
@@ -1513,21 +1615,12 @@ impl OverlayApp {
                 // visually paused instead of jumping to fully-expired.
                 if let Some(freeze) = self.drag_freeze_at.take() {
                     let delta = Instant::now().saturating_duration_since(freeze);
-                    for kc in self.keycaps.iter_mut() {
-                        kc.born = kc.born.checked_add(delta).unwrap_or(kc.born);
-                        if let KeyState::Released { at } = &mut kc.state {
-                            *at = at.checked_add(delta).unwrap_or(*at);
-                        }
+                    for kc in self.keycaps.iter_mut().chain(self.kb_combo.iter_mut()) {
+                        delay_keycap(kc, delta);
                     }
                     for entry in self.kb_keys.values_mut() {
                         entry.born = entry.born.checked_add(delta).unwrap_or(entry.born);
                         if let KeyState::Released { at } = &mut entry.state {
-                            *at = at.checked_add(delta).unwrap_or(*at);
-                        }
-                    }
-                    if let Some(combo) = self.kb_combo.as_mut() {
-                        combo.born = combo.born.checked_add(delta).unwrap_or(combo.born);
-                        if let Some(at) = combo.released_at.as_mut() {
                             *at = at.checked_add(delta).unwrap_or(*at);
                         }
                     }
@@ -1636,6 +1729,43 @@ impl OverlayApp {
             return Some(KbZone::Resize);
         }
         inside(m.body_rect()).then_some(KbZone::Body)
+    }
+
+    /// Whether the canvas point is on the keyboard's top bar (its icons
+    /// included), under the same conditions as [`Self::kb_hit`].
+    fn on_top_bar_canvas(&self, px: f32, py: f32) -> bool {
+        if self.kb_hit_canvas(px, py).is_none() {
+            return false;
+        }
+        let (layout, numpad) = keyboard_view(&self.config);
+        let m = KeyboardMetrics::new(
+            layout,
+            numpad,
+            self.config.keyboard_scale,
+            self.config.keyboard_show_combo,
+        );
+        let (x, y, w, _) = m.ridge_rect();
+        px >= x && px < x + w && py >= y && py < y + m.top_ridge_h
+    }
+
+    /// Whether this right-button event at the canvas point opens the context
+    /// menu: on release over the top bar, and not in the middle of a drag or
+    /// resize.
+    fn opens_context_menu(&self, state: ElementState, px: f32, py: f32) -> bool {
+        state == ElementState::Released
+            && !self.dragging
+            && self.resizing.is_none()
+            && self.on_top_bar_canvas(px, py)
+    }
+
+    /// Open the tray's menu at the cursor.
+    fn show_context_menu(&self) {
+        if let (Some(tray), Some(window)) = (&self.tray, &self.window) {
+            match raw_hwnd(window) {
+                Ok(hwnd) => tray.show_context_menu(hwnd),
+                Err(e) => log::warn!("No window for the context menu: {e}"),
+            }
+        }
     }
 
     /// Show a cursor that tells what a press would do at `(cx, cy)`.
@@ -1847,7 +1977,8 @@ impl OverlayApp {
                     "Media Keys"
                 };
                 log::debug!("fn lock toggled: {label}");
-                self.press_keyboard(hidpp_key(0), None, label.to_string(), now);
+                let mods = Modifiers::default();
+                self.press_keyboard(hidpp_key(0), None, label.to_string(), now, mods);
                 self.fn_lock_flash_until = Some(now + FN_LOCK_FLASH);
             }
             self.fn_lock = fn_lock;
@@ -1860,7 +1991,8 @@ impl OverlayApp {
                 let bit = 1 << col;
                 match (self.hid_held & bit != 0, held & bit != 0) {
                     (false, true) if !self.edit_mode => {
-                        self.press_keyboard(hidpp_key(col), None, String::new(), now);
+                        let (key, text) = (hidpp_key(col), String::new());
+                        self.press_keyboard(key, None, text, now, Modifiers::default());
                     }
                     (true, false) => {
                         self.release_keyboard(hidpp_key(col), now);
@@ -1896,15 +2028,14 @@ impl OverlayApp {
                 }
             }
             if self.config.keyboard_show_combo {
-                if let Some(combo) = &self.kb_combo {
-                    match combo.released_at {
-                        None => next_wake = earliest(next_wake, combo.born + MAX_HELD),
-                        Some(rel) => {
-                            let eff_rel = rel.max(combo.born + duration);
-                            if anim_now < eff_rel {
-                                next_wake = earliest(next_wake, eff_rel);
+                for entry in &self.kb_combo {
+                    match release_effective(entry, duration) {
+                        None => next_wake = earliest(next_wake, entry.born + MAX_HELD),
+                        Some(release) => {
+                            if anim_now < release {
+                                next_wake = earliest(next_wake, release);
                             } else if !self.config.keep_until_pushed
-                                && anim_now < eff_rel + fade_out
+                                && anim_now < release + fade_out
                             {
                                 animating = true;
                             }
@@ -1985,7 +2116,11 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         // works without a tray (just no clean Quit / pause toggle).
         if self.tray.is_none() {
             let showing = !self.paused.load(Ordering::Relaxed);
-            match Tray::build(showing, self.config.display_mode) {
+            match Tray::build(
+                showing,
+                self.config.display_mode,
+                self.config.keyboard_highlight,
+            ) {
                 Ok(t) => self.tray = Some(t),
                 Err(e) => log::error!("Tray icon unavailable: {e:?}"),
             }
@@ -2014,6 +2149,20 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
             // update it right here instead of waiting for the poll.
             WindowEvent::CursorMoved { position, .. } => {
                 self.update_cursor_canvas(position.x as f32, position.y as f32);
+            }
+            // A right click on the keyboard's top bar opens the tray menu.
+            // (The window only receives it while it is not click-through.)
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                // SAFETY: always safe to call.
+                let (cx, cy) = unsafe { window::cursor_pos() };
+                let (px, py) = (cx - self.config.x, cy - self.config.y);
+                if self.opens_context_menu(state, px as f32, py as f32) {
+                    self.show_context_menu();
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_icon = CursorIcon::Default;
@@ -2113,6 +2262,9 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
 
         // React to tray menu clicks (Quit / pause toggle).
         self.poll_tray(event_loop);
+        if let Some(Ok(hwnd)) = self.window.as_ref().map(raw_hwnd) {
+            tray::restore_focus_after_menu(hwnd);
+        }
 
         // React to global hotkeys (pause toggle / clear overlay).
         self.poll_hotkeys();
@@ -2126,6 +2278,11 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
         // Drive dragging by polling the mouse (reliable regardless of focus).
         // Active when drag is enabled (any mode), and always in edit mode.
         let poll_mouse = self.edit_mode || self.config.drag_enabled;
+        // A click that closed the context menu must not act on the keyboard
+        // too (close it, start a drag): treat the button as already down.
+        if tray::take_context_menu_closed() {
+            self.prev_left_down = true;
+        }
         if poll_mouse {
             self.poll_drag();
         } else {
@@ -2149,7 +2306,7 @@ impl ApplicationHandler<RenderCommand> for OverlayApp {
 
         let is_idle = match self.config.display_mode {
             DisplayMode::Keys => self.keycaps.is_empty(),
-            DisplayMode::Keyboard => self.kb_keys.is_empty() && self.kb_combo.is_none(),
+            DisplayMode::Keyboard => self.kb_keys.is_empty() && self.kb_combo.is_empty(),
         };
 
         // Present a single final frame whenever a fade completes (`pruned`) or
@@ -2449,23 +2606,48 @@ fn short_monitor_name(id: &str) -> String {
     id.rsplit('\\').next().unwrap_or(id).to_string()
 }
 
-/// Opacity of the combination banner above the on-screen keyboard.
+/// Opacity of an entry of the banner above the on-screen keyboard.
 fn kb_combo_opacity(
-    combo: &KbCombo,
+    entry: &Keycap,
     now: Instant,
     duration: Duration,
     fade_out: Duration,
     keep_until_pushed: bool,
 ) -> f32 {
-    let Some(rel) = combo.released_at else {
-        return 1.0;
-    };
-    let eff_rel = rel.max(combo.born + duration);
-    if now < eff_rel || keep_until_pushed {
-        1.0
-    } else {
-        1.0 - linear_progress(eff_rel, now, fade_out)
+    match release_effective(entry, duration) {
+        Some(release) if now >= release && !keep_until_pushed => {
+            1.0 - linear_progress(release, now, fade_out)
+        }
+        _ => 1.0,
     }
+}
+
+/// The visible banner entries as `(label, opacity)`, oldest first.
+fn banner_labels(
+    entries: &VecDeque<Keycap>,
+    config: &OverlayConfig,
+    now: Instant,
+) -> Vec<(String, f32)> {
+    let duration = Duration::from_millis(config.duration_ms);
+    let fade_out = Duration::from_millis(config.fade_out_ms as u64);
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let opacity =
+                kb_combo_opacity(entry, now, duration, fade_out, config.keep_until_pushed);
+            // In Mac legends the banner names modifiers as the Mac legends on
+            // the same physical keys do.
+            let mut text = if config.keyboard_legends == KeyLegends::Mac {
+                mac_combo_text(&entry.text)
+            } else {
+                entry.text.clone()
+            };
+            if entry.repeats > 1 {
+                text = format!("{text}  \u{00d7}{}", entry.repeats);
+            }
+            (opacity > 0.0).then_some((text, opacity))
+        })
+        .collect()
 }
 
 /// Text for the edit-position plate: the overlay's live top-left position plus
@@ -2561,6 +2743,157 @@ mod tests {
             )),
             Telemetry::from_config(&crate::config::TelemetryConfig::default(), PathBuf::new()),
         )
+    }
+
+    /// An app in Keyboard Mode whose banner keeps `max` entries.
+    fn banner_app(max: usize) -> OverlayApp {
+        let mut app = app();
+        app.config.display_mode = DisplayMode::Keyboard;
+        app.config.keyboard_max_keys = max;
+        // Maps keys by virtual key, so the test presses light them.
+        app.config.keyboard_layout = "compact-us".into();
+        app
+    }
+
+    fn texts(app: &OverlayApp, now: Instant) -> Vec<String> {
+        banner_labels(&app.kb_combo, &app.config, now)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    fn tap(app: &mut OverlayApp, key: KeyId, text: &str, at: Instant) {
+        app.press(key, None, text.into(), at, no_mods());
+        app.release(key, at + Duration::from_millis(20));
+    }
+
+    #[test]
+    fn keyboard_banner_of_one_keeps_only_the_latest_and_waits_for_all_keys() {
+        let mut app = banner_app(1);
+        let t = Instant::now();
+        tap(&mut app, KEY_A, "a", t);
+        tap(&mut app, KEY_A, "a", t + Duration::from_millis(100));
+        assert_eq!(texts(&app, t + Duration::from_millis(130)), ["a"]);
+        // Held while any key of the keyboard is.
+        app.press((0x42, 0), None, "b".into(), t, no_mods());
+        app.press((0x43, 0), None, "c".into(), t, no_mods());
+        app.release((0x43, 0), t + Duration::from_millis(10));
+        assert_eq!(texts(&app, t), ["c"]);
+        assert!(matches!(app.kb_combo[0].state, KeyState::Held));
+        app.release((0x42, 0), t + Duration::from_millis(20));
+        assert!(matches!(app.kb_combo[0].state, KeyState::Released { .. }));
+    }
+
+    #[test]
+    fn keyboard_banner_keeps_the_last_n_oldest_first_and_goes_idle() {
+        let mut app = banner_app(3);
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        for (i, text) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            tap(&mut app, (0x41 + i as u32, 0), text, ms(100 * i as u64));
+        }
+        assert_eq!(texts(&app, ms(400)), ["b", "c", "d"]);
+
+        // Each entry expires on its own clock: duration_ms 1500 + fade 350.
+        assert!(app.prune(ms(100 + 1500 + 350 + 5)));
+        assert_eq!(texts(&app, ms(1960)), ["c", "d"]);
+        assert!(app.prune(ms(3000)));
+        assert!(app.kb_combo.is_empty());
+        let (animating, _) = app.compute_next_wake(ms(3000));
+        assert!(!animating);
+    }
+
+    #[test]
+    fn keyboard_banner_counts_taps_grows_chords_and_ignores_repeat() {
+        let mut app = banner_app(5);
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        tap(&mut app, KEY_A, "a", t);
+        tap(&mut app, KEY_A, "a", ms(100));
+        assert_eq!(texts(&app, ms(150)), ["a  \u{00d7}2"]);
+        // Past the tap window it is a new entry.
+        tap(&mut app, KEY_A, "a", ms(100 + 20 + 500));
+        assert_eq!(texts(&app, ms(650)).len(), 2);
+
+        // Auto-repeat of a held key, mapped or not on the keyboard.
+        for key in [(0x42, 0), (0xFF, 0x10)] {
+            app.press(key, None, "held".into(), ms(700), no_mods());
+            app.press(key, None, "held".into(), ms(730), no_mods());
+        }
+        assert_eq!(texts(&app, ms(740)).len(), 4);
+
+        app.clear_active_keys();
+        app.config.coalesce_modifiers = true;
+        app.config.show_modifiers_alone = true;
+        app.config.keyboard_legends = KeyLegends::Mac;
+        let ctrl_key = (
+            u32::from(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL),
+            0,
+        );
+        app.press(ctrl_key, None, "Ctrl".into(), t, ctrl());
+        app.press((0x54, 0), None, "Ctrl+T".into(), ms(50), ctrl());
+        assert_eq!(texts(&app, ms(60)), ["Control+T"]);
+        // Its own key releases it, even with Ctrl still down.
+        app.release((0x54, 0), ms(80));
+        assert!(matches!(app.kb_combo[0].state, KeyState::Released { .. }));
+    }
+
+    #[test]
+    fn right_click_menu_opens_only_on_the_keyboard_top_bar() {
+        let mut app = app();
+        app.config.display_mode = DisplayMode::Keyboard;
+        let (layout, numpad) = keyboard_view(&app.config);
+        let m = KeyboardMetrics::new(
+            layout,
+            numpad,
+            app.config.keyboard_scale,
+            app.config.keyboard_show_combo,
+        );
+        let center = |(x, y, w, h): (f32, f32, f32, f32)| (x + w * 0.5, y + h * 0.5);
+        let (rx, ry, rw, _) = m.ridge_rect();
+        let bar = (rx + rw * 0.5, ry + m.top_ridge_h * 0.5);
+        let on_bar = [
+            bar,
+            center(m.close_rect()),
+            center(m.minimize_rect()),
+            center(m.legend_option_rects()[0]),
+        ];
+        let keys = (
+            m.chassis_x + m.chassis_w * 0.5,
+            m.chassis_y + m.chassis_h * 0.5,
+        );
+        let opens = |app: &OverlayApp, (x, y): (f32, f32)| {
+            app.opens_context_menu(ElementState::Released, x, y)
+        };
+
+        for p in on_bar {
+            assert!(opens(&app, p), "{p:?}");
+            assert!(!app.opens_context_menu(ElementState::Pressed, p.0, p.1));
+        }
+        assert!(!opens(&app, keys));
+        // Above the bar is see-through.
+        assert!(!opens(&app, (bar.0, ry - 2.0)));
+
+        // Folded to the top bar.
+        app.kb_minimized = true;
+        assert!(opens(&app, bar));
+        assert!(!opens(&app, keys));
+        app.kb_minimized = false;
+
+        app.dragging = true;
+        assert!(!opens(&app, bar));
+        app.dragging = false;
+
+        // Click-through (drag disabled) unless editing the position.
+        app.config.drag_enabled = false;
+        assert!(!opens(&app, bar));
+        app.edit_mode = true;
+        assert!(opens(&app, bar));
+        app.edit_mode = false;
+        app.config.drag_enabled = true;
+
+        app.config.display_mode = DisplayMode::Keys;
+        assert!(!opens(&app, bar));
     }
 
     #[test]
@@ -2822,7 +3155,7 @@ mod tests {
         assert!(app.press(key_t, None, "Ctrl+Shift+T".into(), t, ctrl()));
         assert_eq!(app.kb_keys.len(), 3);
         assert_eq!(
-            app.kb_combo.as_ref().map(|c| c.text.as_str()),
+            app.kb_combo.back().map(|c| c.text.as_str()),
             Some("Ctrl+Shift+T")
         );
 
@@ -2847,7 +3180,7 @@ mod tests {
         // Pause / clear immediately extinguishes all held keys and the combo banner.
         app.clear_active_keys();
         assert!(app.kb_keys.is_empty());
-        assert!(app.kb_combo.is_none());
+        assert!(app.kb_combo.is_empty());
         let (animating_idle, _) = app.compute_next_wake(t_rel + Duration::from_millis(300));
         assert!(!animating_idle, "idle keyboard must not wake at 60 fps");
     }
@@ -2972,5 +3305,36 @@ mod tests {
         // After the 120ms release fade, the entry is pruned completely.
         assert!(app.prune(at_max + KEYBOARD_KEY_FADE + Duration::from_millis(1)));
         assert!(app.kb_keys.is_empty());
+    }
+
+    #[test]
+    fn stuck_banner_never_schedules_a_wake_in_the_past() {
+        let mut app = app();
+        app.config.display_mode = DisplayMode::Keyboard;
+        app.config.keyboard_layout = "compact-us".into();
+        app.config.keyboard_show_combo = true;
+        app.config.keyboard_max_keys = 1;
+        let t = Instant::now();
+
+        // A second key without banner text is still held when A's time is up.
+        let key_b = crate::keyboard::vk(b'B' as u16);
+        app.press(KEY_A, None, "a".into(), t, no_mods());
+        app.press(
+            key_b,
+            None,
+            String::new(),
+            t + Duration::from_secs(5),
+            no_mods(),
+        );
+        let now = t + MAX_HELD + Duration::from_millis(1);
+        app.last_monitor_check = now;
+        app.last_config_check = now;
+        app.prune(now);
+        assert!(app.any_kb_key_held());
+
+        let settled = now + KEYBOARD_KEY_FADE;
+        app.prune(settled);
+        let (_, wake) = app.compute_next_wake(settled);
+        assert!(wake > settled);
     }
 }

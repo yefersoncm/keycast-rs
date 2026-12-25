@@ -136,6 +136,22 @@ Spanish layouts have the L-shaped ISO Enter.
   another layout is chosen) it keeps its top-left corner, or stays centered in
   its screen-grid cell.
 
+#### How a pressed key is shown
+
+Choose it under *Settings → Apariencia → Al pulsar una tecla* or in the tray
+menu's **Al pulsar una tecla** submenu (`keyboard_highlight`); it applies to
+every layout.
+
+- **Tecla resaltada** (`fill`, default): the whole keycap lights in the theme's
+  accent color.
+- **Contenido en verde** (`legend`): the keycap keeps its resting look and only
+  its letters, symbols, or icons glow green, like the Caps Lock LED. A key with
+  no legend (the space bar) shows a short green bar.
+
+Right-clicking the keyboard's top bar (also when minimized) opens the same menu
+as the tray icon (while the keyboard can be dragged, i.e. `drag_enabled` or edit
+mode; otherwise clicks pass through it).
+
 #### Automatic layout choice
 
 With `keyboard_layout = "auto"`, KeyCast uses the **MX Keys Mini** drawing when it
@@ -194,7 +210,7 @@ The entire top row (`esc`, `F1`–`F12`, `ins`, `del`) is rendered from vector
 
 Every held key illuminates at the same time and fades out in ~120 ms once
 released. When `keyboard_show_combo` is enabled, a banner above the keyboard
-shows the latest key or chord (e.g. `Ctrl+Shift+T`). The `caps lock` key carries
+shows the latest key or chord (e.g. `Ctrl+Shift+T`), or the last `keyboard_max_keys` of them. The `caps lock` key carries
 a green LED dot kept in sync with the real Caps Lock state.
 
 #### Battery and Easy-Switch channel
@@ -468,7 +484,9 @@ location is shown in *Settings → General*.
 | `keyboard_auto_layout` | `""` | Last layout picked by `auto`; written by KeyCast, not meant to be edited. |
 | `keyboard_scale` | `1.0` | Scale factor (`0.5`–`4.0`, saved with two decimals) for the on-screen keyboard canvas; also changed by resizing from the bottom-right corner. |
 | `keyboard_show_combo` | `true` | Show the latest key/chord label (e.g. `Ctrl+Shift+T`) in a banner above the on-screen keyboard. |
+| `keyboard_max_keys` | `1` | How many of the latest keys/chords that banner shows (`1`–`20`), oldest on the left, each fading on its own; those that do not fit the keyboard's width are left out. With more than one, `count_taps` and `coalesce_modifiers` apply as in `keys` mode. |
 | `keyboard_legends` | `real` | `real` (as printed: Mac + Windows), `windows`, or `mac`; also chosen with the icons at the top left of the keyboard. Generic keyboards offer only Windows and Mac (`real` shows the Windows legends). |
+| `keyboard_highlight` | `fill` | How a pressed key is shown: `fill` (the keycap lights in the theme accent) or `legend` (only its letters, symbols, or icons glow green, like the Caps Lock LED). Also in *Settings → Apariencia* and the tray menu. |
 
 ### Geometry & animation — `[overlay]` (cont.)
 

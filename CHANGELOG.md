@@ -8,6 +8,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Pressed-key style** in keyboard mode (`keyboard_highlight = "fill" |
+  "legend"`): the accent keycap as before, or only the key's content glowing
+  green. Chosen in *Settings → Apariencia* or the tray submenu
+  *Al pulsar una tecla*.
+- **Right-click on the keyboard's top bar** opens the same menu as the tray icon.
+- **Last N keys above the keyboard** (`keyboard_max_keys`, default `1`): the
+  combination banner can show a row of the latest keys and chords.
 - **Generic on-screen keyboards** in keyboard mode: English US (ANSI,
   `generic-us`), Spanish Latin America (ISO, `generic-es-la`), and Spanish Spain
   (ISO, `generic-es`). Each is a TKL layout with legends in its language, the

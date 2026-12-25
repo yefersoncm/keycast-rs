@@ -19,6 +19,14 @@ fn serialize_two_decimals<S: serde::Serializer>(value: &f32, ser: S) -> Result<S
     ser.serialize_f64(clean)
 }
 
+/// Most combinations the banner above the on-screen keyboard can show.
+pub const KEYBOARD_MAX_KEYS_MAX: usize = 20;
+
+/// Clamp `keyboard_max_keys` from `config.toml` into `1..=20`.
+pub fn sanitize_keyboard_max_keys(count: usize) -> usize {
+    count.clamp(1, KEYBOARD_MAX_KEYS_MAX)
+}
+
 /// Clamp an arbitrary scale value from `config.toml` into a safe, finite range.
 pub fn sanitize_keyboard_scale(scale: f32) -> f32 {
     if scale.is_finite() {
@@ -56,6 +64,32 @@ pub enum KeyLegends {
 impl KeyLegends {
     /// All options, in the order shown on the keyboard's selector.
     pub const ALL: [KeyLegends; 3] = [KeyLegends::Windows, KeyLegends::Mac, KeyLegends::Real];
+}
+
+/// How the on-screen keyboard shows that a key is pressed.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyHighlight {
+    /// The whole keycap lights in the theme's accent color.
+    #[default]
+    Fill,
+    /// Only the key's content (letters, symbols, icons) glows green, like the
+    /// Caps Lock LED; the keycap keeps its resting look.
+    Legend,
+}
+
+impl KeyHighlight {
+    /// All styles, in the order Settings and the tray menu offer them.
+    pub const ALL: [KeyHighlight; 2] = [KeyHighlight::Fill, KeyHighlight::Legend];
+
+    /// Name shown in Settings and in the tray menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            // "Resaltada", not "azul": the color is the theme's accent.
+            KeyHighlight::Fill => "Tecla resaltada",
+            KeyHighlight::Legend => "Contenido en verde",
+        }
+    }
 }
 
 /// Whether a generic on-screen keyboard shows its numeric keypad.
@@ -192,9 +226,17 @@ pub struct OverlayConfig {
     /// above the on-screen keyboard.
     pub keyboard_show_combo: bool,
 
+    /// How many of the latest key/chord labels the banner above the on-screen
+    /// keyboard shows (`1`–`20`), like `max_keys` in `"keys"` mode.
+    pub keyboard_max_keys: usize,
+
     /// Legends drawn on the on-screen keyboard: `"windows"`, `"mac"` or
     /// `"real"` (as printed on the physical keyboard).
     pub keyboard_legends: KeyLegends,
+
+    /// How a pressed key is shown on the on-screen keyboard: `"fill"` (accent
+    /// keycap) or `"legend"` (green content only).
+    pub keyboard_highlight: KeyHighlight,
 }
 
 impl Default for OverlayConfig {
@@ -230,7 +272,9 @@ impl Default for OverlayConfig {
             keyboard_numpad_detected: false,
             keyboard_scale: 1.0,
             keyboard_show_combo: true,
+            keyboard_max_keys: 1,
             keyboard_legends: KeyLegends::Real,
+            keyboard_highlight: KeyHighlight::Fill,
         }
     }
 }

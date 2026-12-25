@@ -196,6 +196,8 @@ mode = "hotkeys"
             crate::keyboard::DEFAULT_LAYOUT_ID
         );
         assert_eq!(cfg.overlay.keyboard_numpad, NumpadMode::Auto);
+        assert_eq!(cfg.overlay.keyboard_highlight, KeyHighlight::Fill);
+        assert_eq!(cfg.overlay.keyboard_max_keys, 1);
         assert!(!cfg.overlay.keyboard_numpad_detected);
         assert!((cfg.overlay.keyboard_scale - 1.0).abs() < f32::EPSILON);
         assert!(cfg.overlay.keyboard_show_combo);
@@ -232,5 +234,22 @@ mode = "hotkeys"
         let parsed: Config = toml::from_str(&serialized).expect("re-parse config");
         assert!((parsed.overlay.keyboard_scale - 1.53).abs() < 1e-6);
         assert_eq!(parsed.overlay.keyboard_legends, KeyLegends::Mac);
+    }
+
+    #[test]
+    fn keyboard_highlight_defaults_to_fill_and_round_trips() {
+        let old: Config = toml::from_str("[overlay]\nkeyboard_legends = \"mac\"\n").unwrap();
+        assert_eq!(old.overlay.keyboard_highlight, KeyHighlight::Fill);
+        for (value, text) in [
+            (KeyHighlight::Fill, "fill"),
+            (KeyHighlight::Legend, "legend"),
+        ] {
+            let mut cfg = Config::default();
+            cfg.overlay.keyboard_highlight = value;
+            let serialized = toml::to_string(&cfg).unwrap();
+            assert!(serialized.contains(&format!("keyboard_highlight = \"{text}\"")));
+            let parsed: Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(parsed.overlay.keyboard_highlight, value);
+        }
     }
 }
