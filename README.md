@@ -110,7 +110,18 @@ can choose:
   | Tecla resaltada (default) | Contenido en verde |
   |:---:|:---:|
   | <img src="docs/images/keyboard-mode.png" width="400" alt="Pressed keys filled in blue" /> | <img src="docs/images/highlight-green.png" width="400" alt="Only the legends of the pressed keys glow green" /> |
-  | The whole key lights in the theme's accent color. | Only its letters, symbols, or icons glow green. The space bar shows a short green bar. |
+  | The whole key lights in the theme's accent color. | Only what you typed glows green: `2`, or `@` with `Shift`. The space bar shows a short green bar. |
+
+- **RGB lighting around the keys** (*Luces RGB*, off by default): a steady color
+  (*Fijo*), a pulse (*Respiración*), a travelling rainbow (*Ola arcoíris*), or
+  light that spreads from each key you press and fades (*Reactivo*). It works
+  with either pressed-key style; color, speed, and brightness are in
+  *Ajustes → Apariencia*.
+
+  <p align="center">
+    <img src="docs/images/rgb-wave.png" width="680" alt="MX Keys Mini with rainbow light around the keys, and only shift and the opening brace glowing green" /><br />
+    <em>Rainbow wave with the green style: <code>Shift</code>+<code>[</code> lights only the <code>{</code>.</em>
+  </p>
 
 - **How many recent keys appear above it** (*Máx. teclas*, 1 to 20). The newest is
   on the right, and each one fades on its own. The oldest are left out if the row
@@ -133,16 +144,16 @@ three layouts.
   <img src="docs/images/generic-us.png" width="720" alt="Generic US English keyboard with the letter A glowing green" />
 </p>
 
-**Spanish (Latin America)** — ISO, `generic-es-la`
+**Spanish (Latin America)** — ISO, `generic-es-la`, shown here with `Shift` held
 
 <p align="center">
-  <img src="docs/images/generic-es-la.png" width="720" alt="Generic Latin American Spanish keyboard with the letter Ñ glowing green" />
+  <img src="docs/images/generic-es-la.png" width="720" alt="Generic Latin American Spanish keyboard with Shift held: capital letters, and Ñ glowing green" />
 </p>
 
-**Spanish (Spain)** — ISO, `generic-es`, shown here with the numeric keypad
+**Spanish (Spain)** — ISO, `generic-es`, shown here with the numeric keypad and `AltGr`+`2`
 
 <p align="center">
-  <img src="docs/images/generic-es.png" width="820" alt="Generic Spanish keyboard for Spain with numeric keypad and the letter Ñ highlighted" />
+  <img src="docs/images/generic-es.png" width="820" alt="Generic Spanish keyboard for Spain with numeric keypad; AltGr and the @ symbol glow green" />
 </p>
 
 ### Differences between layouts
@@ -204,6 +215,10 @@ and its Enter from the main one.
   language Windows is typing in. If the drawing doesn't match your keyboard, the
   position is right but the printed symbol may differ. The recent-keys row always
   shows the character that was typed.
+- **Letters follow `Shift` and Caps Lock.** They are lowercase at rest and turn
+  uppercase while either one is active, so the drawing shows what you would type.
+- **Only the symbol you typed turns green** (with *Contenido en verde*): on the
+  Spain layout, the `2` key lights `2`, `"` with `Shift`, or `@` with `AltGr`.
 - **`AltGr` lights only `AltGr`.** The extra `Ctrl` that Windows sends with it is
   ignored.
 - **Lock lights are real.** Caps Lock, Num Lock, and Scroll Lock follow their
@@ -230,7 +245,11 @@ Bolt receiver:
 - **Battery**: click the icon to see the percentage for 5 seconds.
 - **Easy-Switch channel**: a green light on `F1`, `F2`, or `F3`.
 - **`fn` lock**: the padlock on `esc` turns green while it is on.
-- **Special keys**, such as dictation, emoji, and screenshot.
+- **Special keys**, such as dictation, emoji, and screenshot. With *Contenido en
+  verde*, the top row lights the icon or the `F1`–`F12` label, whichever function
+  you used.
+
+Its letters stay uppercase, as printed on the real keyboard.
 
 It works alongside Logi Options+ and doesn't need it. Bluetooth is implemented but
 not tested yet. See the [MX Keys Mini guide](docs/mx-keys-mini.md) for the legends,
