@@ -6,8 +6,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 
+- **On-screen keyboard mode** (`display_mode = "keyboard"`): draws the Logitech
+  MX Keys Mini and lights every key you hold, with a banner for the last
+  combination. Switch from the tray, *Ajustes*, or `Ctrl+Alt+K`
+  (`toggle_display_mode`). Drag it anywhere, resize it from its corner (0.5× to
+  4×), or fold it to its top bar.
+- **MX Keys Mini status** through the Logi Bolt receiver (HID++): battery,
+  Easy-Switch channel, fn lock, Caps Lock, and the top-row keys that Logi
+  Options+ handles. Legends for Windows, Mac, or as printed.
 - **RGB lighting around the keys** in keyboard mode, for every layout
   (`keyboard_rgb = "off" | "static" | "breathing" | "wave" | "reactive"`, off by
   default), with `keyboard_rgb_color`, `keyboard_rgb_speed`, and
@@ -20,7 +30,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   symbol; the Windows half of a double modifier; on the MX Keys Mini top row,
   the icon or the small `F1`–`F12` label). Chosen in *Settings → Apariencia* or the tray submenu
   *Al pulsar una tecla*.
-- **Right-click on the keyboard's top bar** opens the same menu as the tray icon.
+- **Right-click on the keyboard** opens the same menu as the tray icon.
 - **Last N keys above the keyboard** (`keyboard_max_keys`, default `1`): the
   combination banner can show a row of the latest keys and chords.
 - **Generic on-screen keyboards** in keyboard mode: English US (ANSI,
@@ -54,9 +64,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An invalid value in `config.toml` no longer resets every setting, and saving
+  no longer overwrites a malformed file with defaults: only the bad setting
+  takes its default (the original is kept as `config.invalid.toml`), and a file
+  with a syntax error is left untouched.
+- The on-screen keyboard no longer ends up partly off-screen when it grows
+  (layout, keypad, mode or scale change); your saved position is kept.
+- Pressing the keyboard to close its context menu now also drags it; before,
+  moving it took a second press.
 - High CPU use while typing: fading keys redrew nonstop instead of at ~60 fps.
 - The extra `Ctrl` that Windows sends with AltGr (and the `Shift` it fakes
   around keypad keys) no longer lights a key in keyboard mode.
+- **Privacy**: debug logs no longer contain the keys you press or your config's
+  lists.
+- The *Solo atajos* filter shows media, launcher, Fn, and brightness keys, and no
+  longer shows characters typed with AltGr.
+- Semi-transparent colors no longer get darker each time they are edited in
+  *Ajustes*, and its folder buttons use the system's Explorer path.
+- A crash report cut in the middle of an accented character no longer aborts
+  the app.
+- The installer asks to close KeyCast before updating, and uninstalling always
+  removes the automatic start.
 
 ## [0.3.0] - 2026-06-14
 
@@ -126,5 +154,6 @@ recordings.
 - **Packaging** — `dist.ps1` builds a versioned, portable release zip with a
   SHA-256 checksum.
 
+[0.4.0]: https://github.com/yefersoncm/keycast-rs/releases/tag/v0.4.0
 [0.3.0]: https://github.com/yefersoncm/keycast-rs/releases/tag/v0.3.0
 [0.2.0]: https://github.com/yefersoncm/keycast-rs/releases/tag/v0.2.0

@@ -1,12 +1,12 @@
 ; Inno Setup script for KeyCast — produces keycast-<version>-setup.exe.
 ;
 ; Build (from the repo root, after `cargo build --release`):
-;   iscc /DMyAppVersion=0.3.0 installer\keycast.iss
+;   iscc /DMyAppVersion=0.4.0 installer\keycast.iss
 ; or just `iscc installer\keycast.iss` to use the default version below.
 ; dist.ps1 -Installer does this for you, and release.yml builds it in CI.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.4.0"
 #endif
 #define MyAppName "KeyCast"
 #define MyAppPublisher "Yeferson Cordoba"

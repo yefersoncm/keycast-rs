@@ -35,16 +35,6 @@ Download the latest version from
 | `keycast-<version>-setup.exe` | You want it installed, with a Start-menu shortcut and uninstaller. |
 | `keycast-<version>-windows-x64.zip` | You prefer a portable copy: extract it and run `keycast.exe`. |
 
-> **Keyboard mode is newer than the latest release.** Version 0.3.0 only has loose
-> keycaps. To use the on-screen keyboards today, build from source:
->
-> ```pwsh
-> git clone https://github.com/yefersoncm/keycast-rs
-> cd keycast-rs
-> cargo build --release   # needs Rust and the MSVC toolchain
-> .\target\release\keycast.exe
-> ```
-
 ### First run on Windows
 
 KeyCast is a small, unsigned, open-source binary, so the first time you run it
@@ -62,8 +52,8 @@ Windows may warn you:
 Verify your download matches the published checksum before running:
 
 ```pwsh
-Get-FileHash -Algorithm SHA256 keycast-0.3.0-windows-x64.zip
-# compare the hash with the contents of keycast-0.3.0-windows-x64.zip.sha256
+Get-FileHash -Algorithm SHA256 keycast-0.4.0-windows-x64.zip
+# compare the hash with the contents of checksums.txt
 ```
 
 ## First steps
@@ -129,8 +119,8 @@ can choose:
 - **Its size**: drag the bottom-right corner, from 0.5× to 4×.
 
 The bar at the top of the keyboard has the legend selector and the minimize and
-close buttons. **Right-click it to open the same menu as the tray icon.** Dragging,
-resizing, and the bar's buttons need `drag_enabled` (on by default); with it off,
+close buttons. **Right-click anywhere on the keyboard to open the same menu as the tray icon.**
+Dragging, resizing, and the bar's buttons need `drag_enabled` (on by default); with it off,
 clicks go through to the window behind.
 
 ## Generic keyboards
@@ -233,9 +223,11 @@ Windows. If a Logitech keyboard reports its battery, its icon appears here too.
 
 ### Size and position
 
-Changing layout or showing the keypad changes the keyboard's width. Its top-left
-corner stays where it was, so near the right edge of the screen you may need to
-drag it left. If you placed it with the 3×3 grid, it stays centered in its cell.
+Changing layout, mode or scale, or showing the keypad, changes the keyboard's
+size. Its top-left corner stays where you put it; if growing would push it off
+the screen, it is shown just far enough in to fit, and goes back when it shrinks.
+Your saved position changes only when you drag it (resizing by the corner never
+moves it). If you placed it with the 3×3 grid, it stays centered in its cell.
 
 ## Logitech MX Keys Mini
 
